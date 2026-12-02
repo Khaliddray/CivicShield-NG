@@ -2,12 +2,14 @@
 
 import unittest
 import uuid
+from datetime import datetime, timedelta, timezone
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from backend.app.main import app
 from backend.app.core.init_db import init_database
 from backend.app.core.database import SessionLocal
+from backend.app.core.security import compute_audit_hash, compute_audit_hash_v2
 from backend.app.modules.auth.service import AuthService
 from backend.app.modules.security_audit.models import AuditLog, SecurityEvent
 from backend.app.modules.security_audit.service import SecurityAuditService
@@ -122,6 +124,91 @@ class TestSecurityModule(unittest.TestCase):
                 clean_entry = db.execute(select(AuditLog).where(AuditLog.id == tamper_id)).scalar_one()
                 clean_entry.action = original_action
                 db.commit()
+
+    def test_03b_verification_follows_links_not_timestamps(self):
+        """A backwards host-clock jump must not invalidate a correctly linked chain."""
+        with SessionLocal() as db:
+            SecurityAuditService.record_audit(
+                db=db,
+                action="CLOCK_SKEW_TEST_A",
+                entity_type="TEST",
+                entity_id="clock-skew-a",
+                commit=False,
+            )
+            second = SecurityAuditService.record_audit(
+                db=db,
+                action="CLOCK_SKEW_TEST_B",
+                entity_type="TEST",
+                entity_id="clock-skew-b",
+                commit=False,
+            )
+            db.commit()
+            original_hash = second.sha256_entry_hash
+            original_timestamp = second.recorded_at
+            skewed_timestamp = original_timestamp - timedelta(hours=1)
+            second.recorded_at = skewed_timestamp
+            second.sha256_entry_hash = compute_audit_hash_v2(
+                second.previous_entry_hash,
+                action=second.action,
+                entity_type=second.entity_type,
+                entity_id=second.entity_id,
+                user_id=second.user_id,
+                ip_address=second.ip_address,
+                user_agent=second.user_agent,
+                details=second.details or {},
+                recorded_at=skewed_timestamp.isoformat(),
+            )
+            db.commit()
+            second_id = second.id
+
+        try:
+            response = self.client.post(
+                "/api/v1/security/audit-logs/verify-ledger",
+                headers={"Authorization": f"Bearer {self.sec_token}"},
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(response.json()["data"]["is_valid"])
+        finally:
+            # Restore the exact original entry so later tests see a clean chain.
+            with SessionLocal() as db:
+                entry = db.execute(select(AuditLog).where(AuditLog.id == second_id)).scalar_one()
+                entry.recorded_at = original_timestamp
+                entry.sha256_entry_hash = original_hash
+                db.commit()
+
+    def test_03c_legacy_v1_entries_remain_verifiable(self):
+        """Pre-v2 four-field ledger entries stay valid under the narrow legacy scheme."""
+        with SessionLocal() as db:
+            anchor = SecurityAuditService.record_audit(
+                db=db,
+                action="LEGACY_ANCHOR",
+                entity_type="TEST",
+                entity_id="legacy-anchor",
+                commit=False,
+            )
+            timestamp_str = datetime.now(timezone.utc).isoformat()
+            legacy = AuditLog(
+                action="LEGACY_IMPORT",
+                entity_type="SYSTEM",
+                entity_id="legacy-entry",
+                previous_entry_hash=anchor.sha256_entry_hash,
+                sha256_entry_hash=compute_audit_hash(
+                    anchor.sha256_entry_hash, "LEGACY_IMPORT", "legacy-entry", timestamp_str
+                ),
+                recorded_at=datetime.fromisoformat(timestamp_str),
+                details={"note": "pre-v2 narrow hash scheme"},
+            )
+            db.add(legacy)
+            db.commit()
+
+        response = self.client.post(
+            "/api/v1/security/audit-logs/verify-ledger",
+            headers={"Authorization": f"Bearer {self.sec_token}"},
+        )
+        self.assertEqual(response.status_code, 200)
+        data = response.json()["data"]
+        self.assertTrue(data["is_valid"])
+        self.assertGreaterEqual(data["legacy_entries_verified"], 1)
 
     def test_04_security_events_and_resolution(self):
         """Test listing security events and resolving open threats with officer notes."""

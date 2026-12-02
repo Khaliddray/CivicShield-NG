@@ -1,5 +1,8 @@
 version: '3.8'
 
+# Required secrets are read from the shell environment or a local .env file.
+# The application refuses to start in production if they are missing or weak.
+
 services:
   backend:
     build:
@@ -10,15 +13,24 @@ services:
     ports:
       - "8000:8000"
     environment:
-      - ENVIRONMENT=production
-      - DATABASE_URL=postgresql+psycopg2://civicshield_user:civicshield_secret_pass@db:5432/civicshield
-      - SECRET_KEY=civicshield-production-super-secret-key-change-before-election-launch-32chars
-      - CORS_ORIGINS=["http://localhost", "http://localhost:5173", "http://127.0.0.1:5173"]
+      ENVIRONMENT: production
+      DEBUG: "false"
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY in .env before deployment}
+      IP_HASH_SALT: ${IP_HASH_SALT:?Set IP_HASH_SALT in .env before deployment}
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-civicshield_user}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env before deployment}@db:5432/${POSTGRES_DB:-civicshield}
+      CORS_ORIGINS: ${CORS_ORIGINS:-["https://localhost"]}
+      UPLOAD_DIR: /app/uploads
     volumes:
       - evidence-vault:/app/uploads
     depends_on:
       db:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8000/api/v1/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
 
   frontend:
     build:
@@ -29,34 +41,25 @@ services:
     ports:
       - "80:80"
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
 
   db:
     image: postgres:16-alpine
     container_name: civicshield-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_USER: civicshield_user
-      POSTGRES_PASSWORD: civicshield_secret_pass
-      POSTGRES_DB: civicshield
+      POSTGRES_USER: ${POSTGRES_USER:-civicshield_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env before deployment}
+      POSTGRES_DB: ${POSTGRES_DB:-civicshield}
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U civicshield_user -d civicshield"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-civicshield_user} -d ${POSTGRES_DB:-civicshield}"]
       interval: 5s
       timeout: 5s
       retries: 5
 
-  redis:
-    image: redis:7-alpine
-    container_name: civicshield-redis
-    restart: unless-stopped
-    ports:
-      - "6379:6379"
-    volumes:
-      - redis-data:/data
-
 volumes:
   postgres-data:
-  redis-data:
   evidence-vault:

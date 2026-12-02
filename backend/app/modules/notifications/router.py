@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
 from backend.app.core.database import get_db
-from backend.app.core.dependencies import get_current_user, require_permission
+from backend.app.core.dependencies import get_current_user, require_permission, require_any_permission
 from backend.app.core.exceptions import EntityNotFoundException
 from backend.app.common.schemas import APIResponse
 from backend.app.modules.auth.models import User
@@ -41,6 +41,27 @@ def get_active_alerts(
     return APIResponse(
         data=[AlertPublicOut.model_validate(a) for a in alerts],
         message="Active early warning alerts retrieved successfully.",
+    )
+
+
+@router.get(
+    "",
+    response_model=APIResponse[List[AlertDetailOut]],
+    summary="List all alert lifecycle states for institutional dual-key review",
+)
+def list_alerts_for_review(
+    alert_status: Optional[str] = Query(None, description="Filter by lifecycle status (DRAFT, PENDING_APPROVAL, ACTIVE, ...)"),
+    limit: int = Query(100, ge=1, le=100),
+    current_user: User = Depends(require_any_permission("alerts:create", "alerts:approve", "alerts:withdraw")),
+    db: Session = Depends(get_db),
+) -> APIResponse[List[AlertDetailOut]]:
+    """Institutional alert queue. Public clients only ever receive `/alerts/active`."""
+    alerts = NotificationService.list_alerts_for_review(
+        db=db, limit=limit, alert_status=alert_status
+    )
+    return APIResponse(
+        data=[AlertDetailOut.model_validate(a) for a in alerts],
+        message=f"Retrieved {len(alerts)} alert record(s) for institutional review.",
     )
 
 

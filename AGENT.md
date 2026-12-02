@@ -49,7 +49,7 @@ The platform bridges Nigerian citizens, civil society fact-checkers, and elector
 4. **Certified Gazette Registry & Hash Verifier:** Search authenticated election notices and verify cryptographic SHA-256 hashes of digital notices to detect document tampering.
 5. **Conversational CivicShield AI:** Interactive assistant that answers civic questions grounded strictly in official gazettes, admitting uncertainty when documents do not exist.
 6. **Active Early Warning Feed:** Nationwide and state-specific advisories detailing verified debunks and official clarifications.
-7. **CivicShield Access:** Multi-modal interface supporting screen readers, keyboard navigation, high contrast, text scaling, and voice input/output.
+7. **CivicShield Access:** Multi-modal interface supporting screen readers, keyboard navigation, high contrast, text scaling, and browser-provided voice dictation/read-aloud (feature-detected with a text fallback).
 
 #### B. CivicShield Command Centre (`CommandDashboard.tsx`)
 1. **Threat Intelligence Overview:** Real-time metrics tracking submission velocity, pending triage queues, high-risk states, and cryptographic ledger health.
@@ -86,10 +86,10 @@ The platform bridges Nigerian citizens, civil society fact-checkers, and elector
 ### 3.3. CivicShield Access — Accessibility
 Accessibility is a core architectural pillar, not an afterthought:
 - **Visual:** High contrast mode toggle, text size scaling (`sm`, `md`, `lg`, `xl`), full keyboard navigation (`tabindex`, visible focus rings), descriptive ARIA labels, semantic HTML landmarks.
-- **Hearing:** Visual notification banners, full textual transcripts for all media, no sound-only alerts.
+- **Hearing:** Visual notification banners and equivalent on-screen text for all alerts and advisories; no sound-only alerts. Uploaded audio is stored as evidence, not auto-transcribed.
 - **Motor:** Large clickable touch targets (minimum 44x44px), zero reliance on drag-and-drop gestures, full keyboard traversal.
 - **Cognitive:** Plain language summaries, clear verification badges with distinctive colors and shapes, minimal clutter.
-- **Voice I/O:** Citizen portal voice input using browser Speech Recognition (with graceful fallback to text) and optional Text-to-Speech (TTS) synthesis for read-aloud responses.
+- **Voice I/O:** Citizen portal dictation uses the browser Web Speech API only (typed text is the fallback when unsupported). Read-aloud uses browser Text-to-Speech. There is **no** server-side STT/TTS provider configured; `/api/v1/voice/transcribe` returns a clearly labelled demo sample and `/synthesize` reports `NOT_AVAILABLE`.
 
 ### 3.4. Multilingual Civic Information
 - Prioritize **English** and **Nigerian Pidgin** for the MVP.
@@ -131,7 +131,7 @@ Accessibility is a core architectural pillar, not an afterthought:
 | **Frontend** | Styling & UI | Tailwind CSS 3.4, Lucide Icons, Recharts 2.15 | Operational |
 | **Frontend** | HTTP Client | Axios 1.7.9 (configured with JWT interceptors) | Operational |
 | **AI Layer** | Architecture | Pluggable `BaseAIProvider` | Operational (`LocalHeuristicAIProvider`) |
-| **Testing** | Test Runner | Python `unittest` via `run_tests.py` | 51/51 Tests Passing (100%) |
+| **Testing** | Test Runner | Python `unittest` via `run_tests.py` | 95/95 Tests Passing (100%) |
 
 ### 4.2. Backend Directory Topology (`backend/app/`)
 
@@ -225,7 +225,7 @@ All three developers and any assisting AI agents must respect the strict ownersh
   2. Protect RBAC authorization guards and API security.
   3. Ensure evidence uploads are virus-safe, MIME-checked, and stored securely.
   4. Guarantee unbroken cryptographic chaining in the audit ledger.
-  5. Run and verify all 51 test cases before any PR or merge.
+  5. Run and verify all 95 test cases before any PR or merge.
 
 ### 5.2. Member 2 — AI & Threat Intelligence Engineer
 - **Primary Modules:**
@@ -259,7 +259,7 @@ All three developers and any assisting AI agents must respect the strict ownersh
 1. **Feature Branches:** Work on dedicated branches (`feat/backend-*`, `feat/ai-*`, `feat/frontend-*`). Never push directly to `main` without running `python3 run_tests.py`.
 2. **Contract First:** Agree on request/response JSON schemas in `schemas.py` and `types/index.ts` before integrating frontend and backend features.
 3. **No Direct Overwriting:** Do not rewrite or restructure another member's working module without explicit coordination.
-4. **Preserve Passing Tests:** The test suite must remain at 100% passing (51/51) after every change.
+4. **Preserve Passing Tests:** The test suite must remain at 100% passing (95/95) after every change.
 
 ---
 
@@ -370,12 +370,12 @@ To ensure delivery within 7 days, work must follow strict prioritization:
 │  ✓ Human Verification Review Queue with binding decisions              │
 │  ✓ Dual-key Early Warning broadcasting & active citizen feed           │
 │  ✓ Tamper-evident cryptographic audit ledger verification              │
-│  ✓ 100% passing test suite (51/51 tests passing)                       │
+│  ✓ 100% passing test suite (95/95 tests passing)                       │
 ├────────────────────────────────────────────────────────────────────────┤
 │ [P1] STANDOUT CAPABILITIES (Days 4–5) — High Impact Differentiation    │
 │  • Narrative Pulse: Grouped report view, velocity score, inspection    │
 │  • CivicShield Access: High contrast, text scaler, keyboard traversal  │
-│  • Voice I/O: Speech recognition input & TTS response playback         │
+│  • Voice I/O: Browser speech dictation & opt-in read-aloud            │
 │  • Live dashboard refresh (10s polling interval)                       │
 ├────────────────────────────────────────────────────────────────────────┤
 │ [P2] TIME-PERMITTING ONLY (Days 6–7) — Do NOT Block P0 or P1           │
@@ -390,9 +390,11 @@ To ensure delivery within 7 days, work must follow strict prioritization:
 ## 9. TESTING, VERIFICATION & QUALITY ASSURANCE
 
 ### 9.1. Test Execution Commands
-The test suite is unified and runs against SQLite WAL in memory or local test database:
+The test suite is unified and runs against an isolated temporary SQLite database and upload
+directory created before the app is imported; it never touches `civicshield.db` or `uploads/`.
+In-process rate limiting is disabled during tests because all `TestClient`s share one process.
 ```bash
-# Run all 51 module and end-to-end acceptance tests
+# Run all 95 module and end-to-end acceptance tests
 python3 run_tests.py
 ```
 
@@ -424,7 +426,7 @@ When an autonomous agent receives an instruction:
 4. **Formulate Plan:** Outline the minimal, precise change required.
 5. **Implement Incrementally:** Use `edit_file` or `write_file` cleanly. Preserve all existing working code, docstrings, and comments.
 6. **Preserve Boundaries:** Respect Member 1, Member 2, and Member 3 ownership rules.
-7. **Run Tests:** Execute `python3 run_tests.py` and ensure all 51 tests pass.
+7. **Run Tests:** Execute `python3 run_tests.py` and ensure all 95 tests pass.
 8. **Verify UI / Endpoint:** Test the endpoint with `curl` or inspect frontend build output (`npm run build`).
 9. **Review Output:** Confirm no side-effects or regressions occurred.
 10. **Report Transparently:** State what changed, what tests ran, and any next steps.

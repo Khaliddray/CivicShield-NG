@@ -18,7 +18,7 @@ from backend.app.modules.verification.schemas import (
 from backend.app.modules.reporting.models import Report, ReportStatusHistory
 from backend.app.modules.registry.models import OfficialDocument
 from backend.app.modules.security_audit.models import AuditLog
-from backend.app.modules.security_audit.service import SecurityAuditService
+from backend.app.modules.security_audit.service import SecurityAuditService, serialized_ledger_write
 from backend.app.common.enums import ReportStatus, PriorityLevel, VerificationDecision
 
 
@@ -81,6 +81,7 @@ class VerificationService:
         return queue_items
 
     @classmethod
+    @serialized_ledger_write
     def record_decision(
         cls,
         db: Session,
@@ -154,6 +155,19 @@ class VerificationService:
         db.refresh(verification)
         logger.info(f"Claim {claim.id} verified as {payload.decision.value} by officer {officer_user_id}")
         return verification
+
+    @staticmethod
+    def list_decisions(
+        db: Session,
+        decision: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[VerificationRecord]:
+        """List recorded human findings so officers can cite one when drafting a warning."""
+        query = select(VerificationRecord)
+        if decision:
+            query = query.where(VerificationRecord.decision == decision)
+        query = query.order_by(desc(VerificationRecord.created_at)).limit(max(1, min(limit, 100)))
+        return list(db.execute(query).scalars().all())
 
     @staticmethod
     def get_verification_record(db: Session, record_id: str) -> Optional[VerificationRecord]:

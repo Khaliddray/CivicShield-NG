@@ -5,12 +5,14 @@ from typing import List, Optional
 import json
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, Query, WebSocket, WebSocketDisconnect, status
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app.core.logging import logger
 from backend.app.core.database import get_db, SessionLocal
 from backend.app.core.dependencies import require_permission
-from backend.app.core.exceptions import EntityNotFoundException
+from backend.app.core.security import decode_token, is_token_revoked
+from backend.app.core.exceptions import AuthenticationException, AuthorizationException, EntityNotFoundException
 from backend.app.common.schemas import APIResponse
 from backend.app.modules.auth.models import User
 from backend.app.modules.narratives.schemas import (
@@ -167,9 +169,44 @@ class NarrativeWebSocketManager:
 ws_manager = NarrativeWebSocketManager()
 
 
+async def _authenticate_websocket(websocket: WebSocket) -> bool:
+    """Authorize the live intelligence feed before any cluster data is sent.
+
+    Browsers cannot set Bearer headers on `WebSocket()`, so the token is read
+    from the `Authorization` header when present, otherwise from the `token`
+    query parameter. The same JWT, revocation and permission rules as HTTP
+    endpoints apply.
+    """
+    auth_header = websocket.headers.get("authorization", "")
+    token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else None
+    token = token or websocket.query_params.get("token")
+    try:
+        if not token:
+            raise AuthenticationException("Authentication required for the live narrative feed.")
+        payload = decode_token(token, expected_type="access")
+        user_id = payload.get("sub")
+        if not user_id:
+            raise AuthenticationException("Malformed authentication token.")
+        with SessionLocal() as db:
+            if is_token_revoked(db, token):
+                raise AuthenticationException("Token has been revoked.")
+            user = db.execute(select(User).where(User.id == user_id)).scalar_one_or_none()
+            if not user or not user.is_active:
+                raise AuthenticationException("Account is unavailable.")
+            if not (user.has_role("ADMINISTRATOR") or user.has_permission("narratives:view")):
+                raise AuthorizationException("Permission 'narratives:view' is required.")
+        return True
+    except (AuthenticationException, AuthorizationException) as exc:
+        logger.warning(f"Rejected unauthenticated narrative WebSocket: {exc}")
+        await websocket.close(code=1008, reason="Unauthorized")
+        return False
+
+
 @router.websocket("/ws")
 async def narrative_pulse_websocket(websocket: WebSocket) -> None:
     """Real-time live WebSocket channel for Narrative Pulse Command Centre dashboard."""
+    if not await _authenticate_websocket(websocket):
+        return
     await ws_manager.connect(websocket)
     try:
         with SessionLocal() as db:

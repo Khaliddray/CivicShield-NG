@@ -1,12 +1,42 @@
 export type UserRole = 'CITIZEN' | 'ANALYST' | 'VERIFICATION_OFFICER' | 'SECURITY_OFFICER' | 'ADMINISTRATOR';
 
-export type ReportStatus = 'PENDING' | 'TRIAGED' | 'UNDER_REVIEW' | 'VERIFIED' | 'CONTRADICTED' | 'DISMISSED' | 'SUBMITTED';
+/** Mirrors backend.app.common.enums.ReportStatus. */
+export type ReportStatus =
+  | 'SUBMITTED'
+  | 'ANALYZING'
+  | 'UNDER_REVIEW'
+  | 'VERIFIED'
+  | 'RESOLVED'
+  | 'DISMISSED'
+  | 'WITHDRAWN';
 
 export type VerificationDecision = 'UNVERIFIED' | 'UNDER_REVIEW' | 'VERIFIED' | 'CONTRADICTED' | 'INSUFFICIENT_EVIDENCE' | 'WITHDRAWN';
 
 export type AlertSeverity = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'INFORMATIONAL';
 
-export type AlertStatus = 'DRAFT' | 'PENDING_APPROVAL' | 'PUBLISHED' | 'EXPIRED' | 'WITHDRAWN';
+/** Mirrors backend.app.common.enums.AlertStatus (APPROVED/REJECTED added in v1.1). */
+export type AlertStatus =
+  | 'DRAFT'
+  | 'PENDING_APPROVAL'
+  | 'APPROVED'
+  | 'ACTIVE'
+  | 'UPDATED'
+  | 'WITHDRAWN'
+  | 'EXPIRED'
+  | 'REJECTED';
+
+export interface PermissionDetail {
+  id?: string;
+  slug: string;
+  description?: string;
+}
+
+export interface RoleDetail {
+  id?: string;
+  name: string;
+  description?: string;
+  permissions?: PermissionDetail[];
+}
 
 export interface User {
   id: string;
@@ -14,7 +44,11 @@ export interface User {
   full_name: string;
   phone_number?: string | null;
   state_of_residence?: string | null;
+  /** Normalized role names. Use this for all authorization checks. */
   roles: UserRole[];
+  role_names?: UserRole[];
+  /** Original nested role objects, retained for display/debug where useful. */
+  role_details?: RoleDetail[];
   permissions: string[];
   is_active: boolean;
   is_verified: boolean;
@@ -56,6 +90,40 @@ export interface ReportStatusHistoryItem {
   notes?: string | null;
   changed_by_user_id?: string | null;
   created_at: string;
+}
+
+/** Privacy-safe public tracking view returned by GET /reports/track/{ref}. */
+export interface PublicVerificationItem {
+  claim_id: string;
+  decision: VerificationDecision;
+  public_clarification: string;
+  official_document_code?: string | null;
+  official_document_title?: string | null;
+  verified_at: string;
+}
+
+export interface PublicStatusEvent {
+  previous_status: string;
+  new_status: string;
+  created_at: string;
+}
+
+export interface PublicReportTracking {
+  id?: string;
+  reference_number: string;
+  title: string;
+  status: ReportStatus;
+  priority: string;
+  nigerian_state?: string | null;
+  encounter_location?: string | null;
+  incident_date?: string | null;
+  created_at: string;
+  updated_at: string;
+  evidence_count: number;
+  claims_count: number;
+  verification_decisions: PublicVerificationItem[];
+  status_history: PublicStatusEvent[];
+  transparency_note: string;
 }
 
 export interface Report {
@@ -252,11 +320,13 @@ export interface SecurityEvent {
   created_at: string;
 }
 
+/** Mirrors backend.app.modules.security_audit.schemas.SecurityMetricsOut. */
 export interface SecurityMetrics {
-  total_audit_records: number;
-  active_threat_events: number;
-  tamper_incidents_recorded: number;
-  brute_force_attempts_blocked: number;
+  failed_logins_last_24h: number;
+  currently_locked_accounts: number;
+  unresolved_security_events: number;
+  tamper_incidents_detected: number;
+  total_audit_records_logged: number;
   ledger_integrity_status: string;
 }
 

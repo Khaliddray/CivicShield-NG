@@ -64,8 +64,32 @@ class StatusHistoryOut(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class PublicVerificationItem(BaseModel):
+    """A human-authored, citable verification result safe for public disclosure."""
+
+    claim_id: str
+    decision: str
+    public_clarification: str
+    official_document_code: Optional[str] = None
+    official_document_title: Optional[str] = None
+    verified_at: datetime
+
+
+class PublicStatusEvent(BaseModel):
+    """Status transition without internal notes or actor identifiers."""
+
+    previous_status: str
+    new_status: str
+    created_at: datetime
+
+
 class ReportPublicOut(BaseModel):
-    """Publicly trackable report response."""
+    """Publicly trackable report response.
+
+    Deliberately excludes submitted narrative text, AI suggestions/confidence,
+    internal notes, user identifiers and IP data. Only human verification
+    results and their official citations are disclosed.
+    """
 
     id: Optional[str] = None
     reference_number: str
@@ -79,6 +103,13 @@ class ReportPublicOut(BaseModel):
     updated_at: datetime
     evidence_count: int = 0
     claims_count: int = 0
+    verification_decisions: List[PublicVerificationItem] = []
+    status_history: List[PublicStatusEvent] = []
+    transparency_note: str = (
+        "AI analysis is advisory only and is never an official finding. "
+        "Only decisions recorded by a human Verification Officer are shown here. "
+        "Where no official gazette exists, the status remains unverified."
+    )
 
     model_config = {"from_attributes": True}
 
@@ -108,7 +139,7 @@ class ReportDetailOut(BaseModel):
 class ReportStatusUpdateRequest(BaseModel):
     """Payload for updating report lifecycle status."""
 
-    status: str = Field(description="New status: UNVERIFIED, UNDER_REVIEW, VERIFIED, CONTRADICTED, INSUFFICIENT_EVIDENCE, WITHDRAWN, RESOLVED, DISMISSED")
+    status: str = Field(description="Authoritative report status. One of SUBMITTED, ANALYZING, UNDER_REVIEW, VERIFIED, RESOLVED, DISMISSED, WITHDRAWN. Invalid transitions are rejected by the backend.")
     notes: Optional[str] = Field(default=None, description="Analyst or officer notes justifying the status change")
 
 

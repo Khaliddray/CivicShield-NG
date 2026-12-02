@@ -6,6 +6,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased] - 2026-11-29
+
+### Added
+- CI workflow running the isolated backend suite and the frontend type-check/build.
+
+### Changed
+- Audit ledger writes are serialized through commit and verified by genesis hash linkage, with
+  fork/cycle/orphan detection and explicit legacy v1 accounting.
+- Test suite runs against isolated temporary DB/uploads and now contains 95 passing tests;
+  documentation reflects the actual count, API docs paths and deployment secrets.
+
+### Fixed
+- Intermittent ledger verification failures caused by a non-monotonic host clock and premature
+  release of the chain lock.
+- Runtime defect in `NotificationService.reject_alert` and stale test assumptions around
+  authentication, RBAC and the live WebSocket contract.
+
+---
+
 ## [1.0.0] - 2026-11-04
 
 ### Added

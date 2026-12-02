@@ -1,13 +1,16 @@
 """Database Security, Audit Ledger Verification, and Threat Monitoring Service."""
 
 from datetime import datetime, timedelta, timezone
+from functools import wraps
 from typing import List, Optional, Tuple
 import threading
 from sqlalchemy import select, func, desc, and_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from backend.app.core.logging import logger
-from backend.app.core.security import compute_audit_hash
+from backend.app.core.database import engine
+from backend.app.core.security import compute_audit_hash, compute_audit_hash_v2, hash_ip_for_privacy
+from backend.app.core.privacy import scrub_pii, scrub_text
 from backend.app.core.exceptions import EntityNotFoundException, ValidationException
 from backend.app.modules.security_audit.models import AuditLog, SecurityEvent
 from backend.app.modules.security_audit.schemas import (
@@ -20,10 +23,71 @@ from backend.app.common.enums import SecurityEventType
 GENESIS_HASH = "GENESIS_ROOT_00000000000000000000000000000000000000000000000000000000"
 
 
+def serialized_ledger_write(func):
+    """Hold the audit-chain lock for a whole service transaction.
+
+    `record_audit(commit=False)` deliberately leaves the row uncommitted so the
+    caller can commit it atomically with its business record. Releasing the
+    lock at that point would let a second request thread read the same
+    previous hash and create a divergent chain. Wrapping the caller keeps the
+    lock held until the transaction commits. The lock is reentrant so nested
+    audited service calls on the same thread remain safe.
+    """
+
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        with SecurityAuditService._audit_lock:
+            return func(*args, **kwargs)
+
+    return wrapper
+
+
 class SecurityAuditService:
     """Manages immutable audit log recording, cryptographic chain verification, and security incident resolution."""
 
-    _audit_lock = threading.Lock()
+    _audit_lock = threading.RLock()
+
+    @classmethod
+    def _current_head_hash(cls, db: Session) -> str:
+        """Return the true chain head visible for this write.
+
+        Sessions are configured with ``autoflush=False`` and may hold a read
+        snapshot opened before another request committed. Querying the head
+        through the caller's session can therefore return a stale hash and
+        create a fork. Read the committed head through a fresh connection
+        while the chain lock is held; prefer any audit rows still pending in
+        the caller's own transaction so nested audited calls chain correctly.
+        """
+        pending = [
+            obj for obj in list(db.new) + list(db.dirty)
+            if isinstance(obj, AuditLog) and obj.sha256_entry_hash
+        ]
+        if pending:
+            pending_hashes = {e.sha256_entry_hash for e in pending}
+            roots = [e for e in pending if e.previous_entry_hash not in pending_hashes]
+            if len(roots) != 1:
+                raise ValidationException("Audit ledger fork detected in the current transaction.")
+            by_parent = {e.previous_entry_hash: e for e in pending}
+            head = roots[0]
+            while head.sha256_entry_hash in by_parent:
+                head = by_parent[head.sha256_entry_hash]
+            return head.sha256_entry_hash
+
+        # Find the hash with no child, i.e. the real chain tip. This is
+        # independent of recorded_at, which is not monotonic if the host clock
+        # is adjusted backwards.
+        child = aliased(AuditLog)
+        with engine.connect() as connection:
+            tips = connection.execute(
+                select(AuditLog.sha256_entry_hash).where(
+                    ~select(child.id).where(
+                        child.previous_entry_hash == AuditLog.sha256_entry_hash
+                    ).exists()
+                )
+            ).scalars().all()
+        if len(tips) > 1:
+            raise ValidationException("Audit ledger fork detected; refusing to append to an ambiguous chain.")
+        return tips[0] if tips else GENESIS_HASH
 
     @classmethod
     def record_audit(
@@ -40,24 +104,37 @@ class SecurityAuditService:
     ) -> AuditLog:
         """Create a new tamper-evident audit log entry chained to the previous entry hash."""
         with cls._audit_lock:
-            # Retrieve the latest audit log entry to establish the cryptographic link
-            latest_entry = db.execute(
-                select(AuditLog).order_by(desc(AuditLog.recorded_at), desc(AuditLog.id)).limit(1)
-            ).scalar_one_or_none()
-            previous_hash = latest_entry.sha256_entry_hash if latest_entry else GENESIS_HASH
+            # Establish the cryptographic link against the real committed head.
+            previous_hash = cls._current_head_hash(db)
 
             now = datetime.now(timezone.utc)
             timestamp_str = now.isoformat()
-            current_hash = compute_audit_hash(previous_hash, action, entity_id, timestamp_str)
+            authority = user_id
+            # Audit entries never persist raw client IPs or PII in details;
+            # store the salted hash and scrub every nested payload field.
+            source_ip = hash_ip_for_privacy(ip_address)
+            safe_details = scrub_pii(details or {})
+            safe_user_agent = scrub_text(user_agent)[:255] if user_agent else None
+            current_hash = compute_audit_hash_v2(
+                previous_hash,
+                action=action,
+                entity_type=entity_type,
+                entity_id=entity_id,
+                user_id=authority,
+                ip_address=source_ip,
+                user_agent=safe_user_agent,
+                details=safe_details,
+                recorded_at=timestamp_str,
+            )
 
             log_entry = AuditLog(
                 user_id=user_id,
                 action=action,
                 entity_type=entity_type,
                 entity_id=entity_id,
-                ip_address=ip_address,
-                user_agent=user_agent,
-                details=details or {},
+                ip_address=source_ip,
+                user_agent=safe_user_agent,
+                details=safe_details,
                 sha256_entry_hash=current_hash,
                 previous_entry_hash=previous_hash,
                 recorded_at=now,
@@ -69,16 +146,19 @@ class SecurityAuditService:
             return log_entry
 
     @classmethod
-    def verify_ledger_integrity(cls, db: Session, limit: int = 10000) -> AuditLedgerVerificationResult:
+    def verify_ledger_integrity(cls, db: Session) -> AuditLedgerVerificationResult:
         """
-        Traverse the audit ledger sequentially and verify every link in the cryptographic hash chain.
-        Proves whether any record has been modified, tampered with, or deleted.
+        Verify the *complete* audit chain from genesis.
+
+        No limit is applied: a truncated verification could hide tampering in
+        older records. Every entry is checked against its full canonical
+        payload (v2). Legacy v1 entries are accepted under their original
+        narrow scheme and counted separately so the limitation is explicit.
         """
-        entries = list(
-            db.execute(
-                select(AuditLog).order_by(AuditLog.recorded_at.asc(), AuditLog.id.asc()).limit(limit)
-            ).scalars().all()
-        )
+        # Order by hash linkage, never by wall-clock timestamps: system clocks
+        # can move backwards (especially in containers), which would otherwise
+        # make a perfectly valid chain look broken.
+        entries = list(db.execute(select(AuditLog)).scalars().all())
 
         if not entries:
             return AuditLedgerVerificationResult(
@@ -87,45 +167,99 @@ class SecurityAuditService:
                 verification_message="Audit ledger is empty. Chain is intact.",
             )
 
-        expected_prev_hash = entries[0].previous_entry_hash
+        def failure(entry_id: str, index: int, message: str, legacy: int = 0) -> AuditLedgerVerificationResult:
+            logger.error(f"Audit ledger verification failed at {entry_id}: {message}")
+            cls._log_tamper_incident(db, entry_id, message)
+            return AuditLedgerVerificationResult(
+                is_valid=False,
+                total_entries_verified=index,
+                broken_chain_at_id=entry_id,
+                verification_message=f"Tampering detected at entry ID {entry_id}! {message}",
+                legacy_entries_verified=legacy,
+            )
 
-        for i, entry in enumerate(entries):
-            # 1. Verify previous hash linkage
-            if entry.previous_entry_hash != expected_prev_hash and i > 0:
-                logger.error(f"Audit ledger broken at entry ID {entry.id}! Previous hash mismatch.")
-                cls._log_tamper_incident(db, entry.id, "Hash chain link broken between records.")
-                return AuditLedgerVerificationResult(
-                    is_valid=False,
-                    total_entries_verified=i,
-                    broken_chain_at_id=entry.id,
-                    verification_message=f"Audit chain verification FAILED at entry ID {entry.id}. Previous hash linkage broken.",
-                )
+        children: dict = {}
+        for entry in entries:
+            children.setdefault(entry.previous_entry_hash, []).append(entry)
 
-            # 2. Recompute entry hash and verify payload integrity
+        genesis_children = children.get(GENESIS_HASH, [])
+        if not genesis_children:
+            return failure(entries[0].id, 0, "Ledger does not start at the genesis hash.")
+        if len(genesis_children) > 1:
+            return failure(genesis_children[1].id, 0, "Audit ledger fork detected at genesis.")
+
+        ordered: list = []
+        seen: set = set()
+        current = genesis_children[0]
+        while current is not None:
+            if current.id in seen:
+                return failure(current.id, len(ordered), "Audit ledger contains a cycle.")
+            seen.add(current.id)
+            ordered.append(current)
+
+            next_entries = children.get(current.sha256_entry_hash, [])
+            if len(next_entries) > 1:
+                return failure(next_entries[1].id, len(ordered), "Audit ledger fork detected.")
+            current = next_entries[0] if next_entries else None
+
+        if len(ordered) != len(entries):
+            orphan = next(e for e in entries if e.id not in seen)
+            return failure(orphan.id, len(ordered), "Orphaned audit entry is not linked to the genesis chain.")
+
+        legacy_entries = 0
+        for i, entry in enumerate(ordered):
             rec_dt = entry.recorded_at
             if rec_dt.tzinfo is None:
                 rec_dt = rec_dt.replace(tzinfo=timezone.utc)
             timestamp_str = rec_dt.isoformat()
-            recomputed = compute_audit_hash(entry.previous_entry_hash, entry.action, entry.entity_id, timestamp_str)
 
-            if entry.sha256_entry_hash != recomputed:
-                logger.error(f"Tampered entry detected at ID {entry.id}! Recomputed hash does not match stored hash.")
-                cls._log_tamper_incident(db, entry.id, "Stored entry hash does not match recomputed payload hash.")
-                return AuditLedgerVerificationResult(
-                    is_valid=False,
-                    total_entries_verified=i,
-                    broken_chain_at_id=entry.id,
-                    verification_message=f"Tampering detected at entry ID {entry.id}! Record payload was altered after recording.",
+            recomputed_v2 = compute_audit_hash_v2(
+                entry.previous_entry_hash,
+                action=entry.action,
+                entity_type=entry.entity_type,
+                entity_id=entry.entity_id,
+                user_id=entry.user_id,
+                ip_address=entry.ip_address,
+                user_agent=entry.user_agent,
+                details=entry.details or {},
+                recorded_at=timestamp_str,
+            )
+            matches = entry.sha256_entry_hash == recomputed_v2
+            if not matches:
+                # Pre-v2 entries only committed to four fields. Accept them
+                # under the legacy scheme so historical ledgers remain valid.
+                recomputed_v1 = compute_audit_hash(
+                    entry.previous_entry_hash, entry.action, entry.entity_id, timestamp_str
+                )
+                if entry.sha256_entry_hash == recomputed_v1:
+                    matches = True
+                    legacy_entries += 1
+
+            if not matches:
+                return failure(
+                    entry.id,
+                    i,
+                    "Stored entry hash does not match recomputed payload hash.",
+                    legacy_entries,
                 )
 
-            expected_prev_hash = entry.sha256_entry_hash
+        message = (
+            f"Cryptographic audit ledger verified successfully across {len(ordered)} entries. "
+            "Hash chain is unbroken from genesis."
+        )
+        if legacy_entries:
+            message += (
+                f" Note: {legacy_entries} legacy v1 entries were verified under the "
+                "original narrow hash scheme and cannot detect non-core field edits."
+            )
 
         return AuditLedgerVerificationResult(
             is_valid=True,
-            total_entries_verified=len(entries),
-            first_verified_hash=entries[0].sha256_entry_hash,
-            latest_verified_hash=entries[-1].sha256_entry_hash,
-            verification_message=f"Cryptographic audit ledger verified successfully across {len(entries)} entries. Hash chain is unbroken.",
+            total_entries_verified=len(ordered),
+            first_verified_hash=ordered[0].sha256_entry_hash,
+            latest_verified_hash=ordered[-1].sha256_entry_hash,
+            verification_message=message,
+            legacy_entries_verified=legacy_entries,
         )
 
     @classmethod

@@ -39,14 +39,18 @@ Create a secure `.env` file based on `.env.example`:
 | Variable | Recommended Production Value | Description |
 |---|---|---|
 | `ENVIRONMENT` | `production` | Enables strict production settings & disables debug logs |
-| `SECRET_KEY` | 64-character random hex string | Signs JWT tokens (`openssl rand -hex 32`) |
-| `DATABASE_URL` | `postgresql+psycopg2://user:pass@host:5432/civicshield` | PostgreSQL connection string |
+| `SECRET_KEY` | 64-character random hex string | Signs JWT tokens (`openssl rand -hex 32`); required in production |
+| `IP_HASH_SALT` | Separate 32-character random hex string | Salt for one-way citizen IP hashing; must differ from `SECRET_KEY` and is required in production (`openssl rand -hex 16`) |
+| `DATABASE_URL` | `postgresql+psycopg2://user:pass@host:5432/civicshield` | PostgreSQL connection string; default local credentials are rejected in production |
+| `TRUST_PROXY_HEADERS` | `false` behind direct exposure; `true` only behind a proxy that overwrites `X-Forwarded-For` | Client-controlled proxy headers are otherwise ignored |
 | `DATABASE_POOL_SIZE` | `20` | Database connection pool size |
 | `DATABASE_MAX_OVERFLOW` | `10` | Max overflow connections beyond pool size |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | `60` | JWT access token validity |
 | `REFRESH_TOKEN_EXPIRE_DAYS` | `7` | JWT refresh token validity |
 | `CORS_ORIGINS` | `["https://civicshield.ng", "https://command.civicshield.ng"]` | Allowed web origins |
-| `UPLOAD_DIR` | `/app/uploads` | Absolute path for encrypted media storage |
+| `UPLOAD_DIR` | `/app/uploads` | Absolute path for evidence storage |
+| `VOICE_STT_PROVIDER` | `local_demo` | No credentialed server STT is wired; the endpoint is explicitly demo-labelled |
+| `VOICE_TTS_PROVIDER` | `browser` | Read-aloud is performed by the browser; the server returns `NOT_AVAILABLE` |
 
 ---
 

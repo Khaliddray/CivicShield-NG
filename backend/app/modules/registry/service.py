@@ -23,7 +23,7 @@ from backend.app.modules.registry.schemas import (
     TrustedSourceOut,
 )
 from backend.app.modules.security_audit.models import AuditLog
-from backend.app.modules.security_audit.service import SecurityAuditService
+from backend.app.modules.security_audit.service import SecurityAuditService, serialized_ledger_write
 
 
 class RegistryService:
@@ -37,6 +37,7 @@ class RegistryService:
         return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
     @classmethod
+    @serialized_ledger_write
     def register_document(
         cls,
         db: Session,

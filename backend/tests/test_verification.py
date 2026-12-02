@@ -132,8 +132,11 @@ class TestVerificationModule(unittest.TestCase):
         self.assertEqual(record["decision"], "CONTRADICTED")
         self.assertEqual(record["official_document_id"], self.doc.id)
 
-        # Inspect claim state
-        claim_res = self.client.get(f"/api/v1/verification/claims/{self.claim_id}")
+        # Inspect claim state (institutional endpoint)
+        claim_res = self.client.get(
+            f"/api/v1/verification/claims/{self.claim_id}",
+            headers={"Authorization": f"Bearer {self.officer_token}"},
+        )
         self.assertEqual(claim_res.status_code, 200)
         claim_data = claim_res.json()["data"]
         self.assertEqual(claim_data["ai_suggested_status"], "CONTRADICTED")

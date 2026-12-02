@@ -30,8 +30,9 @@ python3 -m uvicorn backend.app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
 The interactive OpenAPI documentation will be accessible at:
-- **Swagger UI:** `http://localhost:8000/docs`
-- **ReDoc:** `http://localhost:8000/redoc`
+- **Swagger UI:** `http://localhost:8000/api/v1/docs`
+- **ReDoc:** `http://localhost:8000/api/v1/redoc`
+- **OpenAPI JSON:** `http://localhost:8000/api/v1/openapi.json`
 
 ---
 
@@ -57,7 +58,11 @@ Requests to `/api/*` are automatically proxied to `http://localhost:8000`.
 
 ## 4. Running the Test Suite
 
-The test suite exercises all 50 backend unit and integration tests across all modules:
+The test suite exercises all 95 backend unit, integration and end-to-end tests across all
+modules. `run_tests.py` creates an isolated temporary database and upload directory before
+importing the app, so it never touches the development `civicshield.db` or `uploads/`.
+In-process rate limiting is disabled during the suite because all `TestClient`s share one
+process; production throttling is validated separately.
 
 ```bash
 # Run full unified test runner
@@ -74,6 +79,9 @@ Test suite coverage:
 - **`test_narratives.py`**: Cluster grouping, propagation velocity, threat graph.
 - **`test_security.py`**: Tamper-evident hash chain verification, incident resolution.
 - **`test_verification.py`**: Review queue triage, authoritative decision records.
+- **`test_e2e_workflows.py`**: Seven independently reported institutional acceptance workflows A–G.
+- **`test_e2e_ai_workflow.py` / `test_ai_evaluation.py` / `test_member1_extensions.py`**:
+  AI pipeline, honest voice contract and cross-module integration regressions.
 
 ---
 

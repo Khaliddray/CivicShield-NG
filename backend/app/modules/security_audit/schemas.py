@@ -2,7 +2,9 @@
 
 from typing import List, Optional, Dict, Any
 from datetime import datetime
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+from backend.app.core.privacy import scrub_pii, scrub_text, looks_like_pii
+from backend.app.core.security import hash_identifier_for_privacy
 
 
 class AuditLogOut(BaseModel):
@@ -22,6 +24,24 @@ class AuditLogOut(BaseModel):
 
     model_config = {"from_attributes": True}
 
+    @field_validator("ip_address", mode="before")
+    @classmethod
+    def hide_raw_ip(cls, value: Optional[str]) -> Optional[str]:
+        """Legacy rows may hold raw IPs; never publish them."""
+        if value and looks_like_pii(value):
+            return "[REDACTED_IP]"
+        return value
+
+    @field_validator("user_agent", mode="before")
+    @classmethod
+    def clean_user_agent(cls, value: Optional[str]) -> Optional[str]:
+        return scrub_text(value) if value else value
+
+    @field_validator("details", mode="before")
+    @classmethod
+    def clean_details(cls, value: Optional[dict]) -> dict:
+        return scrub_pii(value or {})
+
 
 class AuditLedgerVerificationResult(BaseModel):
     """Cryptographic ledger verification report."""
@@ -32,6 +52,7 @@ class AuditLedgerVerificationResult(BaseModel):
     latest_verified_hash: Optional[str] = None
     broken_chain_at_id: Optional[str] = None
     verification_message: str
+    legacy_entries_verified: int = 0
 
 
 class SecurityEventOut(BaseModel):
@@ -49,6 +70,31 @@ class SecurityEventOut(BaseModel):
     created_at: datetime
 
     model_config = {"from_attributes": True}
+
+    @field_validator("ip_address", mode="before")
+    @classmethod
+    def hide_raw_ip(cls, value: Optional[str]) -> Optional[str]:
+        if value and looks_like_pii(value):
+            return "[REDACTED_IP]"
+        return value
+
+    @field_validator("user_identifier", mode="before")
+    @classmethod
+    def pseudonymise_identifier(cls, value: Optional[str]) -> Optional[str]:
+        # Legacy rows may contain an email address; publish only a stable hash.
+        if value and not str(value).startswith("ident-"):
+            return hash_identifier_for_privacy(value)
+        return value
+
+    @field_validator("details", mode="before")
+    @classmethod
+    def clean_details(cls, value: Optional[dict]) -> dict:
+        return scrub_pii(value or {})
+
+    @field_validator("resolution_notes", mode="before")
+    @classmethod
+    def clean_resolution_notes(cls, value: Optional[str]) -> Optional[str]:
+        return scrub_text(value) if value else value
 
 
 class SecurityEventResolveRequest(BaseModel):

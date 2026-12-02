@@ -20,7 +20,7 @@ interface NavbarProps {
 }
 
 export const Navbar: React.FC<NavbarProps> = ({ currentView, onViewChange, onOpenAuthModal }) => {
-  const { user, isAuthenticated, logout } = useAuth();
+  const { user, isAuthenticated, isInstitutionalUser, logout } = useAuth();
   const {
     highContrast,
     toggleHighContrast,
@@ -30,10 +30,6 @@ export const Navbar: React.FC<NavbarProps> = ({ currentView, onViewChange, onOpe
     setLanguage,
     t,
   } = useAccessibility();
-
-  const isInstitutionalUser = user?.roles?.some((r) =>
-    ['ANALYST', 'VERIFICATION_OFFICER', 'SECURITY_OFFICER', 'ADMINISTRATOR'].includes(r)
-  );
 
   const cycleTextSize = () => {
     const sizes: TextSize[] = ['sm', 'md', 'lg', 'xl'];
@@ -196,7 +192,7 @@ export const Navbar: React.FC<NavbarProps> = ({ currentView, onViewChange, onOpe
                   <div className="text-right hidden sm:block">
                     <div className="text-xs font-semibold text-slate-200">{user.full_name}</div>
                     <div className="text-[10px] text-emerald-400 font-mono">
-                      {user.roles?.join(', ')}
+                      {user.roles.join(', ')}
                     </div>
                   </div>
                   <button

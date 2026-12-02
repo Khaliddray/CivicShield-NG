@@ -347,8 +347,12 @@ class TestMember1Extensions(unittest.TestCase):
         self.assertEqual(review_res.status_code, 200)
         self.assertEqual(review_res.json()["data"]["status"], "APPROVED")
 
-        # 4. Verify claim details reflects recorded binding decision
-        claim_detail_res = self.client.get(f"/api/v1/verification/claims/{claim_id}")
+        # 4. Verify claim details reflects recorded binding decision (institutional only)
+        claim_detail_res = self.client.get(
+            f"/api/v1/verification/claims/{claim_id}",
+            headers={"Authorization": f"Bearer {self.officer_token}"},
+        )
+        self.assertEqual(claim_detail_res.status_code, 200)
         claim_data = claim_detail_res.json()["data"]
         self.assertEqual(len(claim_data["verifications"]), 1)
         self.assertEqual(claim_data["verifications"][0]["decision"], "CONTRADICTED")
@@ -453,8 +457,13 @@ class TestMember1Extensions(unittest.TestCase):
         )
         self.assertEqual(trans_res.status_code, 200)
         t_data = trans_res.json()["data"]
+        # Honest demo contract: no audio analysis, no fabricated confidence.
         self.assertTrue(len(t_data["transcript"]) > 10)
-        self.assertGreaterEqual(t_data["confidence"], 0.8)
+        self.assertTrue(t_data["demo_mode"])
+        self.assertTrue(t_data["is_uncertain"])
+        self.assertEqual(t_data["confidence"], 0.0)
+        self.assertIsNone(t_data["duration_seconds"])
+        self.assertIn("not analysed", trans_res.json()["message"].lower())
 
         # 2. Synthesize speech for read-aloud
         synth_res = self.client.post(
@@ -467,8 +476,9 @@ class TestMember1Extensions(unittest.TestCase):
         )
         self.assertEqual(synth_res.status_code, 200)
         s_data = synth_res.json()["data"]
-        self.assertEqual(s_data["status"], "READY")
-        self.assertEqual(s_data["audio_format"], "audio/mp3")
+        self.assertEqual(s_data["status"], "NOT_AVAILABLE")
+        self.assertIsNone(s_data["audio_format"])
+        self.assertFalse(s_data["server_generated_audio"])
 
     # --- 9. PRODUCTION HARDENING: TOKEN REVOCATION, HEADERS & STREAMING ---
 
@@ -524,7 +534,10 @@ class TestMember1Extensions(unittest.TestCase):
 
     def test_17_reactive_websocket_push_and_ping(self):
         """Test real-time WebSocket connection lifecycle, initial clusters, and keep-alive ping."""
-        with self.client.websocket_connect("/api/v1/narratives/ws") as websocket:
+        # Phase 6: the live intelligence feed requires a token with narratives:view.
+        with self.client.websocket_connect(
+            f"/api/v1/narratives/ws?token={self.analyst_token}"
+        ) as websocket:
             init_data = websocket.receive_json()
             self.assertEqual(init_data["event"], "INITIAL_CLUSTERS")
             self.assertIn("clusters", init_data)

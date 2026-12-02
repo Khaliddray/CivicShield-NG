@@ -3,7 +3,7 @@
 import re
 from typing import Annotated, List, Optional
 from datetime import datetime
-from pydantic import BaseModel, Field, field_validator, AfterValidator
+from pydantic import BaseModel, Field, field_validator, AfterValidator, computed_field
 from backend.app.common.geo import validate_nigerian_state
 
 # RFC 5322-compliant email regex ensuring zero external dependency footprint
@@ -80,6 +80,18 @@ class UserOut(BaseModel):
     created_at: datetime
 
     model_config = {"from_attributes": True}
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def role_names(self) -> List[str]:
+        """Flat role-name view for clients that do not need nested permission data."""
+        return [role.name for role in self.roles]
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def permissions(self) -> List[str]:
+        """Flattened permission slugs derived from the authoritative role objects."""
+        return sorted({permission.slug for role in self.roles for permission in role.permissions})
 
 
 class TokenResponse(BaseModel):

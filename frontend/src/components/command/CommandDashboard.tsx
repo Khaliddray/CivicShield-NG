@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BarChart3,
   ShieldCheck,
@@ -57,8 +57,15 @@ import {
   QueueItem,
   NarrativeGraph,
   GraphNode,
-  GraphEdge,
+  VerificationRecord,
 } from '../../types';
+
+type Feedback = { kind: 'success' | 'error'; message: string };
+
+function errorMessage(err: unknown, fallback: string): string {
+  const e = err as { response?: { data?: { message?: string } }; message?: string };
+  return e?.response?.data?.message || e?.message || fallback;
+}
 
 const COLORS = ['#10b981', '#3b82f6', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899'];
 
@@ -78,11 +85,37 @@ export const CommandDashboard: React.FC = () => {
   const [securityEvents, setSecurityEvents] = useState<SecurityEvent[]>([]);
   const [ledgerResult, setLedgerResult] = useState<AuditLedgerResult | null>(null);
   const [graphData, setGraphData] = useState<NarrativeGraph | null>(null);
+  const [verificationRecords, setVerificationRecords] = useState<VerificationRecord[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+  const [feedback, setFeedback] = useState<Feedback | null>(null);
+  const [loadErrors, setLoadErrors] = useState<Record<string, string | null>>({});
+  const inFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  /** Inline, accessible feedback replaces all blocking browser alert() dialogs. */
+  const notify = useCallback((kind: Feedback['kind'], message: string) => {
+    setFeedback({ kind, message });
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!feedback) return;
+    const timer = setTimeout(() => {
+      if (mountedRef.current) setFeedback(null);
+    }, 8000);
+    return () => clearTimeout(timer);
+  }, [feedback]);
 
   // Live Auto-Polling Toggle (default: 10s)
   const [isLivePolling, setIsLivePolling] = useState(true);
   const [pollingCountdown, setPollingCountdown] = useState(10);
+  const countdownRef = useRef(10);
 
   // Verification Review Action State
   const [selectedQueueItem, setSelectedQueueItem] = useState<QueueItem | null>(null);
@@ -100,6 +133,8 @@ export const CommandDashboard: React.FC = () => {
   const [alertSummary, setAlertSummary] = useState('');
   const [alertClarification, setAlertClarification] = useState('');
   const [alertSeverity, setAlertSeverity] = useState('HIGH');
+  const [alertCategory, setAlertCategory] = useState('OFFICIAL_CLARIFICATION');
+  const [alertVerificationRecordId, setAlertVerificationRecordId] = useState('');
   const [alertScope, setAlertScope] = useState('NATIONAL');
   const [alertTargetState, setAlertTargetState] = useState('');
   const [isDraftingAlert, setIsDraftingAlert] = useState(false);
@@ -126,79 +161,111 @@ export const CommandDashboard: React.FC = () => {
   const [resolvingEventId, setResolvingEventId] = useState<string | null>(null);
   const [resolutionNotes, setResolutionNotes] = useState('');
 
-  // Fetch all institutional dashboard data
-  const loadDashboardData = async () => {
+  // Fetch all institutional dashboard data. Each source reports its own error,
+  // so one unavailable panel never silently blanks the rest of the dashboard.
+  const loadDashboardData = useCallback(async () => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     setIsLoading(true);
     try {
-      const [
-        reportsRes,
-        queueRes,
-        clustersRes,
-        alertsRes,
-        docsRes,
-        metricsRes,
-        eventsRes,
-        graphRes,
-      ] = await Promise.allSettled([
-        api.get('/reports?limit=20'),
-        api.get('/verification/queue?limit=50'),
-        api.get('/narratives/clusters?limit=20'),
-        api.get('/alerts/active?limit=20'),
-        api.get('/registry/search?page_size=50'),
-        api.get('/security/metrics'),
-        api.get('/security/events?limit=20'),
-        api.get('/narratives/graph'),
-      ]);
+      const sources = [
+        {
+          key: 'reports',
+          url: '/reports?page_size=50',
+          apply: (data: any) => setReports(Array.isArray(data?.items) ? data.items : []),
+        },
+        {
+          key: 'queue',
+          url: '/verification/queue?page_size=50',
+          apply: (data: any) => setQueueItems(Array.isArray(data) ? data : []),
+        },
+        {
+          key: 'clusters',
+          url: '/narratives/clusters?page_size=20',
+          apply: (data: any) => setClusters(Array.isArray(data) ? data : []),
+        },
+        {
+          // Institutional queue, not the public active-only feed: officers must
+          // be able to see drafts and pending dual-key approvals.
+          key: 'alerts',
+          url: '/alerts?limit=100',
+          apply: (data: any) => setAlerts(Array.isArray(data) ? data : []),
+        },
+        {
+          key: 'docs',
+          url: '/registry/search?page_size=50',
+          apply: (data: any) => setOfficialDocs(Array.isArray(data?.items) ? data.items : []),
+        },
+        {
+          key: 'metrics',
+          url: '/security/metrics',
+          apply: (data: any) => setSecurityMetrics(data ?? null),
+        },
+        {
+          key: 'events',
+          url: '/security/events?page_size=20',
+          apply: (data: any) => setSecurityEvents(Array.isArray(data?.items) ? data.items : []),
+        },
+        {
+          key: 'graph',
+          url: '/narratives/graph',
+          apply: (data: any) => setGraphData(data ?? null),
+        },
+        {
+          key: 'decisions',
+          url: '/verification/decisions?limit=50',
+          apply: (data: any) => setVerificationRecords(Array.isArray(data) ? data : []),
+        },
+      ];
 
-      if (reportsRes.status === 'fulfilled') {
-        const d = reportsRes.value.data.data;
-        setReports(d?.items || d || []);
-      }
-      if (queueRes.status === 'fulfilled') {
-        setQueueItems(queueRes.value.data.data || []);
-      }
-      if (clustersRes.status === 'fulfilled') {
-        setClusters(clustersRes.value.data.data || []);
-      }
-      if (alertsRes.status === 'fulfilled') {
-        setAlerts(alertsRes.value.data.data || []);
-      }
-      if (docsRes.status === 'fulfilled') {
-        const d = docsRes.value.data.data;
-        setOfficialDocs(d?.items || d || []);
-      }
-      if (metricsRes.status === 'fulfilled') {
-        setSecurityMetrics(metricsRes.value.data.data);
-      }
-      if (eventsRes.status === 'fulfilled') {
-        const d = eventsRes.value.data.data;
-        setSecurityEvents(d?.items || d || []);
-      }
-      if (graphRes.status === 'fulfilled') {
-        setGraphData(graphRes.value.data.data);
-      }
-    } catch (err) {
-      console.error('Error fetching institutional dashboard data:', err);
+      const results = await Promise.allSettled(sources.map((s) => api.get(s.url)));
+      if (!mountedRef.current) return;
+
+      const nextErrors: Record<string, string | null> = {};
+      results.forEach((result, i) => {
+        const source = sources[i];
+        if (result.status === 'fulfilled') {
+          source.apply(result.value.data?.data);
+          nextErrors[source.key] = null;
+        } else {
+          nextErrors[source.key] = errorMessage(
+            result.reason,
+            `${source.key} data is temporarily unavailable.`,
+          );
+        }
+      });
+      setLoadErrors(nextErrors);
     } finally {
-      setIsLoading(false);
+      inFlightRef.current = false;
+      if (mountedRef.current) setIsLoading(false);
     }
-  };
-
-  useEffect(() => {
-    loadDashboardData();
   }, []);
 
-  // 10-Second Auto-refresh interval
+  const loadRef = useRef(loadDashboardData);
   useEffect(() => {
-    if (!isLivePolling) return;
+    loadRef.current = loadDashboardData;
+  }, [loadDashboardData]);
+
+  useEffect(() => {
+    void loadDashboardData();
+  }, [loadDashboardData]);
+
+  // Auto-refresh reads the latest loader through a ref, never a stale closure,
+  // and pauses while the tab is hidden. The interval is always cleaned up.
+  useEffect(() => {
+    if (!isLivePolling) {
+      countdownRef.current = 10;
+      setPollingCountdown(10);
+      return;
+    }
     const timer = setInterval(() => {
-      setPollingCountdown((prev) => {
-        if (prev <= 1) {
-          loadDashboardData();
-          return 10;
-        }
-        return prev - 1;
-      });
+      if (document.hidden) return;
+      countdownRef.current -= 1;
+      if (countdownRef.current <= 0) {
+        countdownRef.current = 10;
+        void loadRef.current();
+      }
+      setPollingCountdown(countdownRef.current);
     }, 1000);
     return () => clearInterval(timer);
   }, [isLivePolling]);
@@ -214,11 +281,8 @@ export const CommandDashboard: React.FC = () => {
       await api.post('/verification/decisions', {
         claim_id: selectedQueueItem.claim_id,
         decision: verificationDecision,
-        justification_notes:
-          verificationNotes || 'Official verification review executed against certified electoral gazettes.',
-        public_clarification:
-          publicClarification ||
-          `Official review: This claim has been recorded as ${verificationDecision} based on verified documentation.`,
+        justification_notes: verificationNotes.trim(),
+        public_clarification: publicClarification.trim(),
         official_document_id: contradictingDocId || undefined,
         evidence_sources_consulted: contradictingDocId ? [contradictingDocId] : [],
       });
@@ -228,9 +292,9 @@ export const CommandDashboard: React.FC = () => {
       setVerificationNotes('');
       setPublicClarification('');
       setContradictingDocId('');
-      loadDashboardData();
-    } catch (err: any) {
-      alert(err.response?.data?.message || 'Failed to record decision');
+      void loadDashboardData();
+    } catch (err: unknown) {
+      notify('error', errorMessage(err, 'Failed to record decision.'));
     } finally {
       setIsSubmittingDecision(false);
     }
@@ -246,19 +310,21 @@ export const CommandDashboard: React.FC = () => {
         summary: alertSummary,
         full_clarification: alertClarification,
         severity: alertSeverity,
-        category: 'CONFIRMED_MISINFORMATION',
+        category: alertCategory,
         target_scope: alertScope,
         target_states: alertScope === 'STATE_SPECIFIC' && alertTargetState ? [alertTargetState] : [],
+        verification_record_id:
+          alertCategory === 'CONFIRMED_MISINFORMATION' ? alertVerificationRecordId || undefined : undefined,
       });
-
-      alert('Early warning draft created successfully! It now requires approval by a Lead Officer.');
+      notify('success', 'Draft created. It remains pending until an independent officer signs off.');
       setAlertTitle('');
       setAlertSummary('');
       setAlertClarification('');
       setAlertTargetState('');
-      loadDashboardData();
-    } catch (err: any) {
-      alert(err.response?.data?.message || 'Failed to draft alert');
+      setAlertVerificationRecordId('');
+      void loadDashboardData();
+    } catch (err) {
+      notify('error', errorMessage(err, 'Failed to draft alert.'));
     } finally {
       setIsDraftingAlert(false);
     }
@@ -267,11 +333,11 @@ export const CommandDashboard: React.FC = () => {
   // Handle Dual-Key Approving Alert (Lead Officers / Admins)
   const handleApproveAlert = async (alertId: string) => {
     try {
-      await api.post(`/alerts/${alertId}/approve`);
-      alert('Alert approved and broadcast across citizen feeds and channels!');
-      loadDashboardData();
-    } catch (err: any) {
-      alert(err.response?.data?.message || 'Failed to approve alert');
+      const res = await api.post(`/alerts/${alertId}/approve`);
+      notify('success', `Alert ${res.data?.data?.alert_reference ?? alertId} approved and broadcast.`);
+      void loadDashboardData();
+    } catch (err) {
+      notify('error', errorMessage(err, 'Failed to approve alert.'));
     }
   };
 
@@ -283,12 +349,12 @@ export const CommandDashboard: React.FC = () => {
       await api.post(`/alerts/${withdrawingAlertId}/withdraw`, {
         withdrawal_reason: withdrawalReason,
       });
-      alert('Alert withdrawn and marked superseded with official audit justification.');
+      notify('success', 'Alert withdrawn with an auditable justification.');
       setWithdrawingAlertId(null);
       setWithdrawalReason('');
-      loadDashboardData();
-    } catch (err: any) {
-      alert(err.response?.data?.message || 'Failed to withdraw alert');
+      void loadDashboardData();
+    } catch (err) {
+      notify('error', errorMessage(err, 'Failed to withdraw alert.'));
     }
   };
 
@@ -297,22 +363,21 @@ export const CommandDashboard: React.FC = () => {
     e.preventDefault();
     setIsRegisteringDoc(true);
     try {
-      await api.post('/registry/documents', {
+      const res = await api.post('/registry/documents', {
         document_code: docCode.trim().toUpperCase(),
         title: docTitle.trim(),
         issuing_institution: docInstitution.trim(),
         summary: docSummary.trim(),
         content_text: docContent.trim(),
       });
-
-      alert('Official document authenticated and registered with SHA-256 hash!');
+      notify('success', `Document ${res.data?.data?.document_code ?? docCode} certified with SHA-256.`);
       setDocCode('');
       setDocTitle('');
       setDocContent('');
       setDocSummary('');
-      loadDashboardData();
-    } catch (err: any) {
-      alert(err.response?.data?.message || 'Failed to register document');
+      void loadDashboardData();
+    } catch (err) {
+      notify('error', errorMessage(err, 'Failed to register document.'));
     } finally {
       setIsRegisteringDoc(false);
     }
@@ -323,10 +388,11 @@ export const CommandDashboard: React.FC = () => {
     setScanningNarratives(true);
     try {
       const res = await api.post('/narratives/scan');
-      alert(`Narrative scan completed! Formed or updated ${res.data.data.clusters_formed} cluster(s).`);
-      loadDashboardData();
-    } catch (err: any) {
-      alert(err.response?.data?.message || 'Failed to execute narrative scan');
+      const count = res.data?.data?.clusters_updated_or_formed ?? 0;
+      notify('success', `Discovery scan complete: ${count} cluster(s) formed or updated.`);
+      void loadDashboardData();
+    } catch (err) {
+      notify('error', errorMessage(err, 'Failed to execute narrative scan.'));
     } finally {
       setScanningNarratives(false);
     }
@@ -338,7 +404,7 @@ export const CommandDashboard: React.FC = () => {
       const res = await api.get(`/narratives/clusters/${clusterId}`);
       setInspectingCluster(res.data.data);
     } catch (err) {
-      console.error(err);
+      notify('error', errorMessage(err, 'Failed to load cluster details.'));
     }
   };
 
@@ -346,10 +412,10 @@ export const CommandDashboard: React.FC = () => {
   const handleVerifyAuditLedger = async () => {
     setVerifyingLedger(true);
     try {
-      const res = await api.post('/security/verify-ledger');
+      const res = await api.post('/security/audit-logs/verify-ledger');
       setLedgerResult(res.data.data);
-    } catch (err: any) {
-      alert(err.response?.data?.message || 'Verification request failed');
+    } catch (err) {
+      notify('error', errorMessage(err, 'Ledger verification request failed.'));
     } finally {
       setVerifyingLedger(false);
     }
@@ -361,23 +427,26 @@ export const CommandDashboard: React.FC = () => {
     if (!resolvingEventId) return;
     try {
       await api.post(`/security/events/${resolvingEventId}/resolve`, {
-        resolution_notes: resolutionNotes || 'Investigated by Security Officer. Threat neutralized.',
+        resolution_notes: resolutionNotes,
       });
-      alert('Security incident resolved.');
+      notify('success', 'Security incident resolved.');
       setResolvingEventId(null);
       setResolutionNotes('');
-      loadDashboardData();
-    } catch (err: any) {
-      alert(err.response?.data?.message || 'Failed to resolve event');
+      void loadDashboardData();
+    } catch (err) {
+      notify('error', errorMessage(err, 'Failed to resolve event.'));
     }
   };
 
   // Chart data formatting
-  const clusterChartData = clusters.map((c) => ({
-    name: (c.cluster_title || c.cluster_name || 'Cluster').slice(0, 16) + '...',
-    reports: c.reports_count || 1,
-    velocity: Math.round((c.velocity_score || 1) * 10),
-  }));
+  const clusterChartData = clusters.map((c) => {
+    const title = c.cluster_title || c.cluster_name || 'Unnamed cluster';
+    return {
+      name: title.length > 16 ? `${title.slice(0, 16)}…` : title,
+      reports: c.reports_count ?? 0,
+      velocity: Math.round((c.velocity_score ?? 0) * 10),
+    };
+  });
 
   const queueByCategory = queueItems.reduce((acc: Record<string, number>, item) => {
     acc[item.category] = (acc[item.category] || 0) + 1;
@@ -389,8 +458,66 @@ export const CommandDashboard: React.FC = () => {
     value,
   }));
 
+  const humanizeStatus = (status: string) =>
+    status.replace(/_/g, ' ').toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
+  const nigerianStateLabel = (state?: string | null) => state?.trim() || 'National';
+  const failedSources = Object.entries(loadErrors).filter(([, message]) => Boolean(message));
+
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+      {/* Inline operation feedback (no blocking window.alert dialogs) */}
+      {feedback && (
+        <div
+          role={feedback.kind === 'error' ? 'alert' : 'status'}
+          aria-live={feedback.kind === 'error' ? 'assertive' : 'polite'}
+          className={`flex items-start justify-between gap-3 rounded-2xl border p-3.5 text-xs ${
+            feedback.kind === 'error'
+              ? 'border-rose-800 bg-rose-950/80 text-rose-100'
+              : 'border-emerald-800 bg-emerald-950/80 text-emerald-100'
+          }`}
+        >
+          <span className="flex items-start gap-2">
+            {feedback.kind === 'error' ? (
+              <AlertTriangle className="h-4 w-4 flex-shrink-0" aria-hidden="true" />
+            ) : (
+              <CheckCircle className="h-4 w-4 flex-shrink-0" aria-hidden="true" />
+            )}
+            {feedback.message}
+          </span>
+          <button
+            type="button"
+            onClick={() => setFeedback(null)}
+            aria-label="Dismiss notification"
+            className="rounded p-0.5 hover:bg-white/10"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
+      {failedSources.length > 0 && (
+        <div role="alert" className="rounded-2xl border border-amber-800 bg-amber-950/70 p-3.5 text-xs text-amber-100 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="flex items-center gap-2 font-semibold">
+              <AlertTriangle className="h-4 w-4" aria-hidden="true" />
+              Some dashboard panels could not be refreshed. Last loaded values are shown where available.
+            </span>
+            <button
+              type="button"
+              onClick={() => void loadDashboardData()}
+              className="inline-flex items-center gap-1 rounded border border-amber-700 px-2 py-1 font-semibold hover:bg-amber-900"
+            >
+              <RefreshCw className="h-3 w-3" aria-hidden="true" /> Retry
+            </button>
+          </div>
+          <ul className="list-disc pl-5 space-y-0.5 text-amber-200/90">
+            {failedSources.map(([key, message]) => (
+              <li key={key}><strong>{key}</strong>: {message}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {/* Top Header Bar */}
       <section aria-labelledby="command-title" className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 bg-slate-900 border border-slate-800 p-5 rounded-3xl shadow-xl text-white">
         <div className="flex items-center space-x-3.5">
@@ -420,13 +547,14 @@ export const CommandDashboard: React.FC = () => {
                 : 'bg-slate-950 text-slate-400 border-slate-800'
             }`}
             title="Toggle live 10-second polling"
+            aria-pressed={isLivePolling}
           >
             <span className={`w-2 h-2 rounded-full ${isLivePolling ? 'bg-emerald-400 animate-ping' : 'bg-slate-500'}`}></span>
             <span>{isLivePolling ? `Live (${pollingCountdown}s)` : 'Polling Paused'}</span>
           </button>
 
           <button
-            onClick={loadDashboardData}
+            onClick={() => void loadDashboardData()}
             disabled={isLoading}
             className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors"
             title="Refresh dashboard metrics"
@@ -488,24 +616,73 @@ export const CommandDashboard: React.FC = () => {
             <div className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-1">
               <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Active Clusters</span>
               <div className="text-2xl font-black text-blue-400">{clusters.length}</div>
-              <span className="text-[10px] text-slate-500">Coordinated narrative groups</span>
+              <span className="text-[10px] text-slate-500">Recurring narrative groups (not attribution)</span>
             </div>
 
             <div className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-1">
               <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Broadcast Alerts</span>
-              <div className="text-2xl font-black text-emerald-400">{alerts.length}</div>
-              <span className="text-[10px] text-slate-500">Live dual-key advisories</span>
+              <div className="text-2xl font-black text-emerald-400">
+                {alerts.filter((a) => a.status === 'ACTIVE').length}
+              </div>
+              <span className="text-[10px] text-slate-500">
+                Live advisories · {alerts.filter((a) => a.status === 'PENDING_APPROVAL').length} pending sign-off
+              </span>
             </div>
 
             <div className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-1">
               <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Ledger Health</span>
-              <div className="text-2xl font-black text-teal-400">
-                {securityMetrics?.ledger_integrity_status || 'VERIFIED'}
+              <div
+                className={`text-lg font-black ${
+                  securityMetrics?.ledger_integrity_status === 'TAMPER_DETECTED'
+                    ? 'text-rose-400'
+                    : securityMetrics
+                      ? 'text-teal-400'
+                      : 'text-slate-400'
+                }`}
+              >
+                {securityMetrics?.ledger_integrity_status ?? 'NOT CHECKED'}
               </div>
               <span className="text-[10px] text-slate-500 font-mono">
-                {securityMetrics?.total_audit_records || 0} hash chained blocks
+                {securityMetrics ? securityMetrics.total_audit_records_logged : '—'} audit records
               </span>
             </div>
+          </div>
+
+          {/* Institutional report queue — rendered from the paginated API, never fabricated */}
+          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 space-y-4 shadow-xl">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h3 className="font-bold text-sm text-white">Submitted Reports</h3>
+                <p className="text-[11px] text-slate-400">Latest institutional report records with authoritative lifecycle state.</p>
+              </div>
+              <span className="text-[10px] font-mono text-slate-400">{reports.length} loaded</span>
+            </div>
+            {reports.length === 0 ? (
+              <p className="text-xs text-slate-500 py-6 text-center">
+                {loadErrors.reports ? 'Report list unavailable. Use Retry above.' : 'No reports have been submitted yet.'}
+              </p>
+            ) : (
+              <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                {reports.map((report) => (
+                  <div key={report.id} className="rounded-xl bg-slate-950 border border-slate-800 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="min-w-0 flex-1">
+                      <span className="font-mono text-emerald-400 text-[10px]">{report.reference_number}</span>
+                      <p className="text-white font-semibold truncate">{report.title}</p>
+                      <span className="text-[10px] text-slate-500">
+                        {nigerianStateLabel(report.nigerian_state)} · Priority {humanizeStatus(report.priority)}
+                      </span>
+                    </div>
+                    <span
+                      role="status"
+                      aria-label={`Report status: ${humanizeStatus(report.status)}`}
+                      className="px-2 py-1 rounded-full text-[10px] font-bold uppercase bg-blue-950 text-blue-300 border border-blue-800"
+                    >
+                      {humanizeStatus(report.status)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Charts Row */}
@@ -617,12 +794,24 @@ export const CommandDashboard: React.FC = () => {
                           : 'bg-slate-950 border-slate-800 hover:border-slate-700'
                       }`}
                       role="button"
+                      aria-pressed={isSelected}
+                      aria-label={`Select claim from report ${item.report_reference}`}
                       tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setSelectedQueueItem(item);
+                        }
+                      }}
                     >
                       <div className="flex items-center justify-between text-xs">
                         <span className="font-mono font-bold text-emerald-400">{item.report_reference}</span>
                         <div className="flex items-center space-x-1.5">
-                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-950 text-amber-300 border border-amber-800 uppercase">
+                          <span
+                            role="status"
+                            aria-label={`Report priority: ${humanizeStatus(item.report_priority)}`}
+                            className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-950 text-amber-300 border border-amber-800 uppercase"
+                          >
                             {item.report_priority}
                           </span>
                           <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-slate-900 text-slate-400 border border-slate-800">
@@ -641,7 +830,9 @@ export const CommandDashboard: React.FC = () => {
 
                       <div className="flex items-center justify-between text-[10px] text-slate-500 pt-1">
                         <span>Category: <strong className="text-slate-300">{item.category}</strong></span>
-                        <span>AI Suggestion: <strong className="text-amber-400">{item.ai_suggested_status}</strong></span>
+                        <span aria-label="Advisory AI suggestion, not an official finding">
+                          AI Suggestion (advisory): <strong className="text-amber-400">{item.ai_suggested_status}</strong>
+                        </span>
                       </div>
                     </div>
                   );
@@ -846,6 +1037,15 @@ export const CommandDashboard: React.FC = () => {
                       <g
                         key={node.id}
                         onClick={() => setSelectedGraphNode(node)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            setSelectedGraphNode(node);
+                          }
+                        }}
+                        role="button"
+                        tabIndex={0}
+                        aria-label={`Select ${node.type.toLowerCase()} node ${node.label}`}
                         className="cursor-pointer transition-transform hover:scale-110"
                       >
                         <circle
@@ -901,15 +1101,26 @@ export const CommandDashboard: React.FC = () => {
                 key={cluster.id}
                 className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-3.5 hover:border-slate-700 transition-all cursor-pointer"
                 onClick={() => handleInspectCluster(cluster.id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    void handleInspectCluster(cluster.id);
+                  }
+                }}
                 role="button"
+                aria-label={`Inspect cluster ${cluster.cluster_title || cluster.cluster_name || cluster.id}`}
                 tabIndex={0}
               >
                 <div className="flex items-center justify-between gap-2">
                   <h4 className="font-bold text-sm text-white truncate">
                     {cluster.cluster_title || cluster.cluster_name}
                   </h4>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-950 text-blue-300 border border-blue-800 uppercase whitespace-nowrap">
-                    {cluster.amplification_pattern}
+                  <span
+                    role="status"
+                    aria-label={`Verification status: ${humanizeStatus(cluster.verification_status)}`}
+                    className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-950 text-blue-300 border border-blue-800 uppercase whitespace-nowrap"
+                  >
+                    {humanizeStatus(cluster.verification_status)}
                   </span>
                 </div>
 
@@ -920,18 +1131,18 @@ export const CommandDashboard: React.FC = () => {
                 <div className="grid grid-cols-3 gap-2 text-center text-xs">
                   <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800/80">
                     <span className="text-[10px] text-slate-400 block">Reports</span>
-                    <strong className="text-white text-sm">{cluster.reports_count || 1}</strong>
+                    <strong className="text-white text-sm">{cluster.reports_count ?? 0}</strong>
                   </div>
                   <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800/80">
                     <span className="text-[10px] text-slate-400 block">Velocity</span>
                     <strong className="text-emerald-400 text-sm">
-                      {(cluster.velocity_score || 1).toFixed(1)}x
+                      {(cluster.velocity_score ?? 0).toFixed(1)}x
                     </strong>
                   </div>
                   <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800/80">
                     <span className="text-[10px] text-slate-400 block">States</span>
                     <strong className="text-white text-sm">
-                      {cluster.geographic_scope?.length || 1}
+                      {cluster.geographic_scope?.length ?? 0}
                     </strong>
                   </div>
                 </div>
@@ -1148,6 +1359,50 @@ export const CommandDashboard: React.FC = () => {
                 />
               </div>
 
+              <div>
+                <label htmlFor="advisory-category-select" className="block text-xs font-bold text-slate-300 mb-1">Category *</label>
+                <select
+                  id="advisory-category-select"
+                  value={alertCategory}
+                  onChange={(e) => setAlertCategory(e.target.value)}
+                  className="w-full p-3 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white focus:outline-none focus:border-blue-500"
+                >
+                  <option value="OFFICIAL_CLARIFICATION">OFFICIAL_CLARIFICATION</option>
+                  <option value="EMERGING_SUSPICIOUS">EMERGING_SUSPICIOUS</option>
+                  <option value="CONFIRMED_MISINFORMATION">CONFIRMED_MISINFORMATION (requires a CONTRADICTED finding)</option>
+                  <option value="SECURITY_INCIDENT">SECURITY_INCIDENT</option>
+                </select>
+              </div>
+
+              {alertCategory === 'CONFIRMED_MISINFORMATION' && (
+                <div>
+                  <label htmlFor="advisory-verification-record" className="block text-xs font-bold text-slate-300 mb-1">
+                    Human Verification Record *
+                  </label>
+                  <select
+                    id="advisory-verification-record"
+                    required
+                    value={alertVerificationRecordId}
+                    onChange={(e) => setAlertVerificationRecordId(e.target.value)}
+                    className="w-full p-3 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white focus:outline-none focus:border-blue-500"
+                  >
+                    <option value="">Select a recorded CONTRADICTED finding…</option>
+                    {verificationRecords
+                      .filter((record) => record.decision === 'CONTRADICTED')
+                      .map((record) => (
+                        <option key={record.id} value={record.id}>
+                          {record.id.slice(0, 8)} — claim {record.claim_id.slice(0, 8)}
+                        </option>
+                      ))}
+                  </select>
+                  <p className="mt-1 text-[10px] text-slate-500">
+                    Backend rejects confirmed-misinformation drafts without an evidence-backed CONTRADICTED finding.
+                    {verificationRecords.filter((r) => r.decision === 'CONTRADICTED').length === 0 &&
+                      ' Record one in the Verification Queue first.'}
+                  </p>
+                </div>
+              )}
+
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label htmlFor="advisory-severity-select" className="block text-xs font-bold text-slate-300 mb-1">Severity *</label>
@@ -1263,9 +1518,15 @@ export const CommandDashboard: React.FC = () => {
                     <p className="text-[11px] text-slate-300 leading-relaxed">{al.summary}</p>
 
                     <div className="pt-2 flex flex-wrap items-center justify-between gap-2 text-xs border-t border-slate-800">
-                      <span className="text-[10px] font-mono text-slate-400">Status: {al.status}</span>
+                      <span
+                        role="status"
+                        aria-label={`Alert lifecycle status: ${humanizeStatus(al.status)}`}
+                        className="text-[10px] font-mono text-slate-400"
+                      >
+                        Status: {humanizeStatus(al.status)}
+                      </span>
                       <div className="flex items-center space-x-2">
-                        {al.status === 'PENDING_APPROVAL' && (
+                        {al.status === 'PENDING_APPROVAL' && hasPermission('alerts:approve') && (
                           <button
                             onClick={() => handleApproveAlert(al.id)}
                             className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow"
@@ -1273,7 +1534,7 @@ export const CommandDashboard: React.FC = () => {
                             Dual-Key Sign-Off &amp; Broadcast
                           </button>
                         )}
-                        {al.status === 'PUBLISHED' && (
+                        {al.status === 'ACTIVE' && hasPermission('alerts:withdraw') && (
                           <button
                             onClick={() => setWithdrawingAlertId(al.id)}
                             className="px-2.5 py-1 rounded-lg bg-rose-950 hover:bg-rose-900 text-rose-300 border border-rose-800 text-[11px] font-semibold"
@@ -1464,6 +1725,7 @@ export const CommandDashboard: React.FC = () => {
                       id="resolution-notes-area"
                       rows={3}
                       required
+                      minLength={10}
                       value={resolutionNotes}
                       onChange={(e) => setResolutionNotes(e.target.value)}
                       placeholder="Detail actions taken to investigate and neutralize the incident..."

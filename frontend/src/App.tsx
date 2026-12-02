@@ -9,14 +9,21 @@ import { CommandDashboard } from './components/command/CommandDashboard';
 import { Shield, Lock } from 'lucide-react';
 
 const AppContent: React.FC = () => {
-  const { user, isAuthenticated } = useAuth();
+  const { isAuthenticated, isInstitutionalUser, isLoading } = useAuth();
   const { t } = useAccessibility();
   const [currentView, setCurrentView] = useState<'citizen' | 'command'>('citizen');
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
 
-  const isInstitutionalUser = user?.roles?.some((r) =>
-    ['ANALYST', 'VERIFICATION_OFFICER', 'SECURITY_OFFICER', 'ADMINISTRATOR'].includes(r)
-  );
+  if (isLoading) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-200 flex items-center justify-center" role="status" aria-live="polite">
+        <div className="text-center space-y-3">
+          <Shield className="w-10 h-10 mx-auto text-emerald-500 animate-pulse" />
+          <p className="text-sm font-semibold">Restoring secure session…</p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans antialiased">
@@ -33,7 +40,7 @@ const AppContent: React.FC = () => {
         onOpenAuthModal={() => setIsAuthModalOpen(true)}
       />
 
-      {/* Real-time Early Warning Alert Banner with TTS */}
+      {/* Real-time Early Warning Alert Banner with opt-in browser read-aloud */}
       <AlertBanner />
 
       {/* Main Content Area */}

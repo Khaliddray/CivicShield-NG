@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 
 export type TextSize = 'sm' | 'md' | 'lg' | 'xl';
 export type AppLanguage = 'en' | 'pcm';
@@ -68,9 +68,12 @@ const TRANSLATIONS: Record<AppLanguage, Record<string, string>> = {
     // Voice
     voice_record: 'Dictate by Voice',
     voice_listening: 'Listening... Speak clearly',
-    voice_stop: 'Stop Recording',
+    voice_stop: 'Stop Dictation',
     voice_read_aloud: 'Read aloud',
     voice_stop_reading: 'Stop audio',
+    voice_browser_only: 'Dictation and read-aloud use your browser speech features. Audio is not sent to CivicShield servers for transcription.',
+    voice_unsupported: 'Speech recognition is unavailable in this browser. Please type the text instead.',
+    voice_tts_unsupported: 'Read-aloud is unavailable in this browser. The text remains visible on screen.',
 
     // Tracking
     track_input_label: 'Enter Canonical Reference Code',
@@ -140,9 +143,12 @@ const TRANSLATIONS: Record<AppLanguage, Record<string, string>> = {
     // Voice
     voice_record: 'Talk With Your Mouth (Voice)',
     voice_listening: 'I dey listen... Talk clearly now',
-    voice_stop: 'Stop Recording',
+    voice_stop: 'Stop Dictation',
     voice_read_aloud: 'Read am out for me',
     voice_stop_reading: 'Stop voice',
+    voice_browser_only: 'Voice dey use your browser own speech feature. Audio no dey go CivicShield server for transcription.',
+    voice_unsupported: 'Speech recognition no dey work for this browser. Abeg type the text.',
+    voice_tts_unsupported: 'Read-aloud no dey work for this browser. The text still dey on screen.',
 
     // Tracking
     track_input_label: 'Put Your Special Reference Number',
@@ -188,6 +194,7 @@ export const AccessibilityProvider: React.FC<{ children: React.ReactNode }> = ({
   const [announcement, setAnnouncement] = useState<string>('');
   const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
   const [isListening, setIsListening] = useState<boolean>(false);
+  const recognitionRef = useRef<any | null>(null);
 
   const speechSupported = typeof window !== 'undefined' && 'speechSynthesis' in window;
   const recognitionSupported =
@@ -243,7 +250,12 @@ export const AccessibilityProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const speak = useCallback(
     (text: string) => {
-      if (!speechSupported) return;
+      if (!speechSupported) {
+        // Graceful, accessible fallback: announce in the live region and keep
+        // the original text visible. Never pretend audio was produced.
+        setAnnouncement(`${t('voice_tts_unsupported')} ${text}`);
+        return;
+      }
       window.speechSynthesis.cancel();
       const utterance = new SpeechSynthesisUtterance(text);
       utterance.rate = 0.95;
@@ -253,7 +265,7 @@ export const AccessibilityProvider: React.FC<{ children: React.ReactNode }> = ({
       utterance.onerror = () => setIsSpeaking(false);
       window.speechSynthesis.speak(utterance);
     },
-    [speechSupported, language]
+    [speechSupported, language, t]
   );
 
   const stopSpeaking = useCallback(() => {
@@ -269,33 +281,79 @@ export const AccessibilityProvider: React.FC<{ children: React.ReactNode }> = ({
         return;
       }
 
+      // Stop any previous session before starting a new one.
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          /* already stopped */
+        }
+      }
       const SpeechRecognition =
         (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
       const recognition = new SpeechRecognition();
+      recognitionRef.current = recognition;
       recognition.continuous = false;
       recognition.interimResults = false;
       recognition.lang = language === 'pcm' ? 'en-NG' : 'en-US';
 
       recognition.onstart = () => setIsListening(true);
       recognition.onresult = (event: any) => {
-        const transcript = event.results[0][0].transcript;
+        const transcript = event.results[0]?.[0]?.transcript?.trim();
         setIsListening(false);
-        onResult(transcript);
+        recognitionRef.current = null;
+        if (transcript) onResult(transcript);
       };
       recognition.onerror = (event: any) => {
         setIsListening(false);
+        recognitionRef.current = null;
         if (onError) onError(event.error || 'Failed to capture voice.');
       };
-      recognition.onend = () => setIsListening(false);
+      recognition.onend = () => {
+        setIsListening(false);
+        recognitionRef.current = null;
+      };
 
-      recognition.start();
+      try {
+        recognition.start();
+      } catch {
+        setIsListening(false);
+        recognitionRef.current = null;
+        if (onError) onError('Speech recognition could not be started.');
+      }
     },
     [recognitionSupported, language]
   );
 
   const stopListening = useCallback(() => {
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        /* already stopped */
+      }
+      recognitionRef.current = null;
+    }
     setIsListening(false);
   }, []);
+
+  // Release microphone sessions and speech synthesis on unmount.
+  useEffect(
+    () => () => {
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          /* already stopped */
+        }
+        recognitionRef.current = null;
+      }
+      if (typeof window !== 'undefined' && speechSupported) {
+        window.speechSynthesis.cancel();
+      }
+    },
+    [speechSupported]
+  );
 
   return (
     <AccessibilityContext.Provider

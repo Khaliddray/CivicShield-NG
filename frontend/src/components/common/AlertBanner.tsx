@@ -1,11 +1,11 @@
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ChevronRight,
   X,
   Volume2,
   VolumeX,
-  Radio,
+  RefreshCw,
   FileCheck2,
 } from 'lucide-react';
 import api from '../../api/client';
@@ -17,30 +17,70 @@ export const AlertBanner: React.FC = () => {
   const [currentIndex, setCurrentIndex] = useState(0);
   const [isExpanded, setIsExpanded] = useState(false);
   const [dismissed, setDismissed] = useState(false);
-  const { speak, stopSpeaking, isSpeaking, t, language } = useAccessibility();
+  const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const { speak, stopSpeaking, isSpeaking, speechSupported, t, language } = useAccessibility();
 
-  useEffect(() => {
-    const fetchActiveAlerts = async () => {
-      try {
-        const res = await api.get('/alerts/active?limit=5');
-        if (res.data?.data && res.data.data.length > 0) {
-          setAlerts(res.data.data);
-        }
-      } catch (err) {
-        console.error('Failed to load active early warnings:', err);
-      }
-    };
-
-    fetchActiveAlerts();
-    const interval = setInterval(fetchActiveAlerts, 30000); // 30s auto-refresh
-    return () => clearInterval(interval);
+  const fetchActiveAlerts = useCallback(async () => {
+    try {
+      const res = await api.get('/alerts/active?limit=5');
+      const payload = res.data?.data;
+      setAlerts(Array.isArray(payload) ? payload : []);
+      setError(null);
+    } catch (err: any) {
+      // Keep previously rendered alerts visible and offer an explicit retry.
+      setError(err?.response?.data?.message ?? 'Early warning feed is temporarily unavailable.');
+    } finally {
+      setIsLoading(false);
+    }
   }, []);
 
-  if (dismissed || alerts.length === 0) {
+  useEffect(() => {
+    let mounted = true;
+    const load = async () => {
+      if (mounted) await fetchActiveAlerts();
+    };
+    void load();
+    const interval = setInterval(load, 30000); // 30s auto-refresh
+    return () => {
+      mounted = false;
+      clearInterval(interval);
+    };
+  }, [fetchActiveAlerts]);
+
+  // Clamp the index on every render so a shrinking feed can never dereference undefined.
+  const safeIndex = alerts.length === 0 ? 0 : Math.min(currentIndex, alerts.length - 1);
+  const current = alerts[safeIndex];
+
+  if (dismissed) return null;
+
+  if (!current) {
+    if (error) {
+      return (
+        <div
+          role="alert"
+          className="border-b border-amber-800 bg-amber-950/90 px-4 py-2 text-center text-xs text-amber-100"
+        >
+          <span>{error}</span>{' '}
+          <button
+            onClick={() => void fetchActiveAlerts()}
+            className="ml-2 inline-flex items-center gap-1 rounded border border-amber-700 px-2 py-1 font-semibold hover:bg-amber-900"
+          >
+            <RefreshCw className="h-3 w-3" aria-hidden="true" /> Retry
+          </button>
+        </div>
+      );
+    }
+    if (isLoading) {
+      return (
+        <div role="status" aria-live="polite" className="border-b border-slate-800 bg-slate-950 px-4 py-2 text-center text-xs text-slate-400">
+          Checking for active early warnings…
+        </div>
+      );
+    }
     return null;
   }
 
-  const current = alerts[currentIndex];
   const isCritical = current.severity === 'CRITICAL';
 
   const handleReadAloud = () => {
@@ -50,6 +90,11 @@ export const AlertBanner: React.FC = () => {
       const speechText = `${current.severity} Early Warning: ${current.title}. Summary: ${current.summary}. Official clarification: ${current.full_clarification}`;
       speak(speechText);
     }
+  };
+
+  const handleNext = () => {
+    setIsExpanded(false);
+    setCurrentIndex((prev) => (alerts.length === 0 ? 0 : (prev + 1) % alerts.length));
   };
 
   return (
@@ -84,7 +129,7 @@ export const AlertBanner: React.FC = () => {
 
           {/* Action Buttons */}
           <div className="flex items-center space-x-2 flex-shrink-0">
-            {/* Read Aloud Text-to-Speech Button */}
+            {speechSupported && (
             <button
               onClick={handleReadAloud}
               className={`p-1.5 rounded-lg border transition-all flex items-center space-x-1 text-xs ${
@@ -100,30 +145,26 @@ export const AlertBanner: React.FC = () => {
                 {isSpeaking ? 'Stop' : 'Listen'}
               </span>
             </button>
+            )}
 
-            {/* Pagination if multiple alerts */}
             {alerts.length > 1 && (
               <span className="text-[11px] text-white/70 hidden sm:inline">
-                {currentIndex + 1}/{alerts.length}
+                {safeIndex + 1}/{alerts.length}
               </span>
             )}
 
-            {/* Expand Clarification Details */}
             <button
               onClick={() => setIsExpanded(!isExpanded)}
               className="px-2.5 py-1 rounded-lg bg-black/40 hover:bg-black/60 border border-white/20 text-xs font-semibold transition-colors flex items-center space-x-1"
               aria-expanded={isExpanded}
             >
               <span>{isExpanded ? t('alerts_hide_details', 'Hide Details') : t('alerts_view_clarification', 'View Clarification')}</span>
-              <ChevronRight
-                className={`w-3.5 h-3.5 transition-transform ${isExpanded ? 'rotate-90' : ''}`}
-              />
+              <ChevronRight className={`w-3.5 h-3.5 transition-transform ${isExpanded ? 'rotate-90' : ''}`} />
             </button>
 
-            {/* Next Alert */}
             {alerts.length > 1 && (
               <button
-                onClick={() => setCurrentIndex((prev) => (prev + 1) % alerts.length)}
+                onClick={handleNext}
                 className="px-2 py-1 rounded-lg bg-black/40 hover:bg-black/60 border border-white/20 text-xs"
                 title="Next alert"
                 aria-label="View next alert"
@@ -132,7 +173,17 @@ export const AlertBanner: React.FC = () => {
               </button>
             )}
 
-            {/* Dismiss Banner */}
+            {error && (
+              <button
+                onClick={() => void fetchActiveAlerts()}
+                className="p-1.5 rounded-lg bg-black/40 hover:bg-black/60 border border-white/20 text-white/90"
+                title="Retry loading alerts"
+                aria-label="Retry loading early warnings"
+              >
+                <RefreshCw className="w-4 h-4" />
+              </button>
+            )}
+
             <button
               onClick={() => setDismissed(true)}
               className="p-1 rounded-lg hover:bg-white/10 text-white/70 hover:text-white transition-colors"
@@ -144,7 +195,6 @@ export const AlertBanner: React.FC = () => {
           </div>
         </div>
 
-        {/* Collapsible Clarification Panel */}
         {isExpanded && (
           <div className="mt-3 pt-3 border-t border-white/15 grid grid-cols-1 md:grid-cols-2 gap-4 text-xs animate-fadeIn">
             <div className="p-3.5 rounded-xl bg-black/40 border border-white/10 space-y-1">

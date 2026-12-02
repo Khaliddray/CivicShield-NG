@@ -276,8 +276,10 @@ class TestAIEvaluationSuite(unittest.TestCase):
         similar = "Polling units in Ward 3 experienced severe delays because INEC officials arrived late without ink."
         candidates = [{"id": "rep-cand-1", "text": similar}]
 
+        # Institutional endpoint: Phase 6 requires claims:analyze permission.
         res = self.client.post(
             "/api/v1/ai/similar-reports",
+            headers={"Authorization": f"Bearer {self.analyst_token}"},
             json={"target_text": target, "candidate_reports": candidates, "threshold": 0.40},
         )
         self.assertEqual(res.status_code, 200)

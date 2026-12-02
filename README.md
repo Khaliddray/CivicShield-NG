@@ -7,7 +7,7 @@
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?style=for-the-badge&logo=fastapi&logoColor=white)
 ![React 18](https://img.shields.io/badge/React-18.3+-61DAFB?style=for-the-badge&logo=react&logoColor=black)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.7+-3178C6?style=for-the-badge&logo=typescript&logoColor=white)
-![Tests Passing](https://img.shields.io/badge/Tests-50%2F50%20Passing%20(100%25)-10B981?style=for-the-badge&logo=checkmarx)
+![Tests Passing](https://img.shields.io/badge/Tests-95%2F95%20Passing%20(100%25)-10B981?style=for-the-badge&logo=checkmarx)
 ![License](https://img.shields.io/badge/License-MIT-008751?style=for-the-badge)
 
 **"Detect early. Verify intelligently. Protect securely. Respond collectively."**
@@ -30,7 +30,7 @@ CivicShield NG delivers two deeply synchronized experiences powered by a unified
 
 ### A. CivicShield AI — Citizen-Facing Intelligence Portal
 *Designed for web accessibility and future WhatsApp/Telegram conversational gateways.*
-- **Low-Friction Reporting:** Submit suspicious electoral announcements, photos, screenshots, voice notes, and videos without mandatory registration.
+- **Low-Friction Reporting:** Submit suspicious electoral announcements, photos, screenshots, audio notes (stored as evidence, not auto-transcribed), and videos without mandatory registration. Browser dictation is available where supported; typed text is always accepted.
 - **Privacy Assurance:** Citizen IP addresses are salted and hashed with SHA-256; zero personal identifiable information (PII) is exposed.
 - **Reference Tracking:** Generates a unique tracking reference code (`CS-YYYYMMDD-XXXXXX`) to inspect review status in real-time.
 - **Official Gazette Registry & Hash Verifier:** Search authenticated election notices and compute SHA-256 hashes on the fly to detect document tampering.
@@ -129,8 +129,9 @@ python3 -c "from backend.app.core.init_db import init_database; init_database()"
 python3 -m uvicorn backend.app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 API Documentation:
-- Swagger UI: `http://localhost:8000/docs`
-- ReDoc: `http://localhost:8000/redoc`
+- Swagger UI: `http://localhost:8000/api/v1/docs`
+- ReDoc: `http://localhost:8000/api/v1/redoc`
+- OpenAPI JSON: `http://localhost:8000/api/v1/openapi.json`
 
 ### 6.2. Running the Frontend
 
@@ -147,14 +148,19 @@ Open `http://localhost:5173` in your browser.
 ### 6.3. Running the Test Suite
 
 ```bash
-# Run the unified test runner executing all 50 module tests
+# Run the unified test runner: 95 unit/integration/E2E tests on an isolated temp DB
 python3 run_tests.py
 ```
+
+`run_tests.py` creates a temporary SQLite database and upload directory before importing the
+application, so the suite never reads or writes the development `civicshield.db` or `uploads/`.
+In-process rate limiting is disabled for tests (all `TestClient`s share one process); production
+rate limiting stays enabled and is validated separately.
 
 ### 6.4. Running with Docker Compose
 
 ```bash
-# Build and deploy the full stack (FastAPI, React, PostgreSQL 16, Redis)
+# Build and deploy the full stack (FastAPI, React, PostgreSQL 16)
 docker compose up -d --build
 ```
 

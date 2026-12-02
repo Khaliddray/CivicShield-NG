@@ -77,15 +77,39 @@ def submit_verification_decision(
 
 
 @router.get(
+    "/decisions",
+    response_model=APIResponse[List[VerificationRecordOut]],
+    summary="List recorded human verification decisions for citation and alert drafting",
+)
+def list_verification_decisions(
+    decision: Optional[str] = Query(None, description="Filter by decision (e.g. CONTRADICTED)"),
+    limit: int = Query(50, ge=1, le=100),
+    current_user: User = Depends(require_any_permission("claims:verify", "claims:analyze")),
+    db: Session = Depends(get_db),
+) -> APIResponse[List[VerificationRecordOut]]:
+    """Officer-visible list of authoritative findings, never AI suggestions."""
+    records = VerificationService.list_decisions(db=db, decision=decision, limit=limit)
+    return APIResponse(
+        data=[VerificationRecordOut.model_validate(r) for r in records],
+        message=f"Retrieved {len(records)} recorded verification decision(s).",
+    )
+
+
+@router.get(
     "/decisions/{record_id}",
     response_model=APIResponse[VerificationRecordOut],
     summary="Inspect verification decision and supporting citations",
 )
 def get_decision(
     record_id: str,
+    current_user: User = Depends(require_any_permission("claims:verify", "claims:analyze")),
     db: Session = Depends(get_db),
 ) -> APIResponse[VerificationRecordOut]:
-    """Retrieve full verification finding and evidence justifications."""
+    """Retrieve full verification finding and evidence justifications (institutional only).
+
+    The citizen-facing tracking endpoint exposes only `public_clarification`
+    and citations; internal justification notes are never public.
+    """
     record = VerificationService.get_verification_record(db=db, record_id=record_id)
     if not record:
         raise EntityNotFoundException("VerificationRecord", record_id)
@@ -103,9 +127,10 @@ def get_decision(
 )
 def get_claim_detail(
     claim_id: str,
+    current_user: User = Depends(require_any_permission("claims:verify", "claims:analyze")),
     db: Session = Depends(get_db),
 ) -> APIResponse[ClaimDetailOut]:
-    """Inspect claim lifecycle and all recorded verification decisions."""
+    """Inspect claim lifecycle and all recorded verification decisions (institutional only)."""
     claim = VerificationService.get_claim(db=db, claim_id=claim_id)
     if not claim:
         raise EntityNotFoundException("Claim", claim_id)

@@ -92,6 +92,7 @@ def generate_structured_assessment(
 )
 def detect_similar_reports(
     request_data: SimilarityDetectionRequest,
+    current_user: User = Depends(require_permission("claims:analyze")),
     db: Session = Depends(get_db),
 ) -> APIResponse[SimilarityDetectionResponse]:
     """Calculates algorithmic similarity against database or candidate reports."""

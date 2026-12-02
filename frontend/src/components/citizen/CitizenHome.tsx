@@ -26,9 +26,15 @@ import {
   Shield,
   FileSearch,
   Filter,
+  WifiOff,
 } from 'lucide-react';
 import api from '../../api/client';
-import { Report, OfficialDocument, HashVerificationResult, ClaimAnalysisResult } from '../../types';
+import {
+  PublicReportTracking,
+  OfficialDocument,
+  HashVerificationResult,
+  ClaimAnalysisResult,
+} from '../../types';
 import { useAccessibility } from '../../context/AccessibilityContext';
 
 const NIGERIAN_STATES = [
@@ -88,6 +94,7 @@ export const CitizenHome: React.FC = () => {
       if (queue.length === 0) return;
 
       const remaining: any[] = [];
+      const submittedRefs: string[] = [];
       for (const item of queue) {
         try {
           const formData = new FormData();
@@ -95,15 +102,25 @@ export const CitizenHome: React.FC = () => {
           formData.append('content_text', item.content_text);
           formData.append('source_platform', item.source_platform);
           if (item.nigerian_state) formData.append('nigerian_state', item.nigerian_state);
-          await api.post('/reports/submit', formData);
+          const res = await api.post('/reports/submit', formData);
+          const reference = res.data?.data?.reference_number;
+          if (reference) submittedRefs.push(reference);
         } catch {
           remaining.push(item);
         }
       }
       localStorage.setItem('civicshield_offline_queue', JSON.stringify(remaining));
       setOfflineCount(remaining.length);
+      if (submittedRefs.length > 0) {
+        setSyncMessage(
+          `Submitted: ${submittedRefs.join(', ')}. Use each reference to track its official status online.`,
+        );
+      } else {
+        setSyncMessage('Queued reports could not be submitted yet; they remain on this device.');
+      }
     } catch (err) {
       console.error('Error syncing offline queue:', err);
+      setSyncMessage('The offline queue could not be read; no reports were submitted.');
     }
   };
 
@@ -136,11 +153,13 @@ export const CitizenHome: React.FC = () => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submissionSuccess, setSubmissionSuccess] = useState<{ referenceNumber: string } | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [copiedRef, setCopiedRef] = useState(false);
 
   // Tracking State
   const [trackRef, setTrackRef] = useState('');
-  const [trackingReport, setTrackingReport] = useState<Report | null>(null);
+  const [trackingReport, setTrackingReport] = useState<PublicReportTracking | null>(null);
   const [trackingLoading, setTrackingLoading] = useState(false);
   const [trackingError, setTrackingError] = useState<string | null>(null);
 
@@ -192,8 +211,9 @@ export const CitizenHome: React.FC = () => {
     setSelectedFiles((prev) => prev.filter((_, i) => i !== idx));
   };
 
-  // Voice recording for report content
+  // Browser-only voice dictation for report content (no server-side STT claimed).
   const handleVoiceInputReport = () => {
+    setVoiceError(null);
     if (isListening) {
       stopListening();
     } else {
@@ -201,9 +221,7 @@ export const CitizenHome: React.FC = () => {
         (transcript) => {
           setReportContent((prev) => (prev ? `${prev} ${transcript}` : transcript));
         },
-        (err) => {
-          alert(`Voice error: ${err}`);
-        }
+        (err) => setVoiceError(`${t('voice_unsupported', 'Speech recognition is unavailable.')} ${err}`)
       );
     }
   };
@@ -217,9 +235,7 @@ export const CitizenHome: React.FC = () => {
         (transcript) => {
           setChatInput((prev) => (prev ? `${prev} ${transcript}` : transcript));
         },
-        (err) => {
-          alert(`Voice error: ${err}`);
-        }
+        (err) => setVoiceError(`${t('voice_unsupported', 'Speech recognition is unavailable.')} ${err}`)
       );
     }
   };
@@ -439,7 +455,7 @@ export const CitizenHome: React.FC = () => {
             {isOnline ? 'Network Operational' : `Offline Mode (${offlineCount} report${offlineCount === 1 ? '' : 's'} queued)`}
           </span>
           {!isOnline && (
-            <span className="text-slate-500 text-[11px]">Submissions will auto-sync upon reconnection</span>
+            <span className="text-slate-500 text-[11px]">Queued locally on this device only</span>
           )}
         </div>
 
@@ -468,6 +484,25 @@ export const CitizenHome: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {!isOnline && (
+        <div role="status" aria-live="polite" className="rounded-2xl border border-amber-800 bg-amber-950/70 p-4 text-xs text-amber-100 space-y-2">
+          <p className="font-bold flex items-center gap-2">
+            <WifiOff className="h-4 w-4" aria-hidden="true" /> You are currently offline
+          </p>
+          <p>
+            Reports you submit now are stored <strong>only on this device</strong> and have
+            <strong> not been submitted</strong>. They will be sent automatically when the connection
+            returns. There is no confirmation reference until that happens.
+          </p>
+          <p>
+            Official tracking status, certified gazette registry entries and early warnings are
+            <strong> live online services</strong>. Any previously loaded data may be stale and must
+            not be relied upon as the current official position.
+          </p>
+          {syncMessage && <p className="text-amber-200/90">{syncMessage}</p>}
+        </div>
+      )}
 
       {/* Primary Feature Tabs */}
       <nav aria-label="Feature sections" className="flex w-full max-w-full border-b border-slate-800 gap-2 overflow-x-auto pb-1" role="tablist">
@@ -670,6 +705,16 @@ export const CitizenHome: React.FC = () => {
                 )}
                 className="w-full p-3 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500 leading-relaxed"
               />
+              {voiceError && (
+                <p role="alert" className="mt-2 text-[11px] text-rose-300 rounded-lg bg-rose-950/60 border border-rose-800 px-3 py-2">
+                  {voiceError}
+                </p>
+              )}
+              {recognitionSupported && (
+                <p className="mt-2 text-[10px] text-slate-500 leading-relaxed">
+                  {t('voice_browser_only', 'Dictation uses your browser speech features. Audio is not sent to CivicShield servers for transcription.')}
+                </p>
+              )}
             </div>
 
             {/* Platform & State Selection */}
@@ -860,7 +905,7 @@ export const CitizenHome: React.FC = () => {
                     className={`px-3 py-1 rounded-full text-xs font-bold uppercase ${
                       trackingReport.status === 'VERIFIED'
                         ? 'bg-emerald-950 text-emerald-300 border border-emerald-700'
-                        : trackingReport.status === 'CONTRADICTED'
+                        : trackingReport.status === 'RESOLVED'
                         ? 'bg-rose-950 text-rose-300 border border-rose-700'
                         : 'bg-amber-950 text-amber-300 border border-amber-700'
                     }`}
@@ -873,74 +918,82 @@ export const CitizenHome: React.FC = () => {
                 </div>
               </div>
 
-              {/* Report Narrative Content */}
-              <div>
-                <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wide">Submitted Narrative</h3>
-                <p className="text-xs text-white leading-relaxed mt-1 p-3 rounded-xl bg-slate-900 border border-slate-800/80 italic">
-                  "{trackingReport.content_text}"
-                </p>
+              <div className="flex flex-wrap gap-4 text-[11px] text-slate-400">
+                <span><strong className="text-slate-200">{trackingReport.claims_count}</strong> extracted claim(s)</span>
+                <span><strong className="text-slate-200">{trackingReport.evidence_count}</strong> evidence file(s)</span>
+                <span>Submitted {new Date(trackingReport.created_at).toLocaleString()}</span>
               </div>
 
-              {/* Atomic Claims Evaluated */}
-              {trackingReport.claims && trackingReport.claims.length > 0 && (
-                <div className="space-y-3">
-                  <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wide">
-                    Extracted Claims &amp; Authoritative Review
-                  </h3>
+              {/* Human-authored verification results only */}
+              <div className="space-y-3">
+                <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wide">
+                  Authoritative Verification Decisions
+                </h3>
+                {trackingReport.verification_decisions?.length ? (
                   <div className="space-y-3">
-                    {trackingReport.claims.map((claim) => (
+                    {trackingReport.verification_decisions.map((decision) => (
                       <div
-                        key={claim.id}
+                        key={decision.claim_id}
                         className="p-4 rounded-xl bg-slate-900/90 border border-slate-800 space-y-2"
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-semibold text-white">{claim.claim_text}</span>
-                          <span
-                            className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase whitespace-nowrap ${
-                              claim.ai_suggested_status === 'CONTRADICTED'
-                                ? 'bg-rose-950 text-rose-400 border border-rose-800'
-                                : claim.ai_suggested_status === 'VERIFIED'
-                                ? 'bg-emerald-950 text-emerald-400 border border-emerald-800'
-                                : 'bg-slate-800 text-slate-300'
-                            }`}
-                          >
-                            {claim.ai_suggested_status}
+                          <span className="text-[10px] font-mono text-slate-500">
+                            Claim {decision.claim_id.slice(0, 8)}
+                          </span>
+                          <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-emerald-950 text-emerald-300 border border-emerald-800">
+                            {decision.decision}
                           </span>
                         </div>
-
-                        {claim.ai_analysis_summary && (
-                          <p className="text-[11px] text-slate-300 leading-relaxed">
-                            {claim.ai_analysis_summary}
-                          </p>
-                        )}
-
-                        <div className="flex items-center space-x-3 text-[10px] text-slate-500 pt-1">
-                          <span>Category: <strong className="text-slate-300">{claim.category}</strong></span>
-                          <span>•</span>
-                          <span>AI Confidence: <strong className="text-slate-300">{Math.round(claim.ai_confidence_score * 100)}%</strong></span>
+                        <p className="text-xs text-white leading-relaxed whitespace-pre-line">
+                          {decision.public_clarification}
+                        </p>
+                        <div className="text-[10px] text-slate-500">
+                          {decision.official_document_code ? (
+                            <>
+                              Certified source:{' '}
+                              <strong className="text-slate-300">
+                                {decision.official_document_code}
+                                {decision.official_document_title ? ` — ${decision.official_document_title}` : ''}
+                              </strong>
+                            </>
+                          ) : (
+                            'No certified gazette was cited for this decision.'
+                          )}
+                          {' • '}
+                          {new Date(decision.verified_at).toLocaleString()}
                         </div>
                       </div>
                     ))}
                   </div>
-                </div>
-              )}
+                ) : (
+                  <p className="text-xs text-amber-300/90 p-3 rounded-xl bg-amber-950/40 border border-amber-900">
+                    No human verification decision has been recorded yet. Automated analysis is
+                    advisory only and is not an official finding. Please check back as officers
+                    complete their review against certified gazettes.
+                  </p>
+                )}
+              </div>
 
               {/* Status Audit History Timeline */}
               {trackingReport.status_history && trackingReport.status_history.length > 0 && (
                 <div className="space-y-2 pt-2 border-t border-slate-800">
-                  <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wide">Audit Trail</h3>
+                  <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wide">Status Timeline</h3>
                   <div className="space-y-1.5">
                     {trackingReport.status_history.map((h, i) => (
                       <div key={i} className="flex items-center space-x-2 text-[11px] text-slate-400 font-mono">
                         <span className="text-emerald-400">&bull;</span>
                         <span>{new Date(h.created_at).toLocaleString()}:</span>
                         <span className="text-slate-200">{h.previous_status} &rarr; {h.new_status}</span>
-                        {h.notes && <span className="text-slate-500">({h.notes})</span>}
                       </div>
                     ))}
                   </div>
                 </div>
               )}
+
+              <p className="text-[11px] text-slate-500 border-t border-slate-800 pt-3 leading-relaxed">
+                <Info className="inline w-3 h-3 mr-1" aria-hidden="true" />
+                {trackingReport.transparency_note}
+              </p>
             </div>
           )}
         </section>

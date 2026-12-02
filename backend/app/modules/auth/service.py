@@ -14,14 +14,17 @@ from backend.app.core.security import (
     create_refresh_token,
     decode_token,
     compute_audit_hash,
+    hash_ip_for_privacy,
+    hash_identifier_for_privacy,
 )
+from backend.app.core.privacy import scrub_pii
 from backend.app.core.exceptions import (
     AuthenticationException,
     AuthorizationException,
     DuplicateEntityException,
     EntityNotFoundException,
 )
-from backend.app.modules.security_audit.service import SecurityAuditService
+from backend.app.modules.security_audit.service import SecurityAuditService, serialized_ledger_write
 from backend.app.modules.auth.models import User, Role
 from backend.app.modules.auth.schemas import (
     UserRegisterRequest,
@@ -38,6 +41,7 @@ class AuthService:
     """Manages user authentication lifecycle, token distribution, and security events."""
 
     @staticmethod
+    @serialized_ledger_write
     def register_user(
         db: Session,
         request: UserRegisterRequest,
@@ -98,6 +102,7 @@ class AuthService:
         return user
 
     @staticmethod
+    @serialized_ledger_write
     def authenticate_user(
         db: Session,
         request: UserLoginRequest,
@@ -343,12 +348,12 @@ class AuthService:
         user_identifier: Optional[str],
         details: dict,
     ) -> None:
-        """Helper to log security incidents."""
+        """Helper to log security incidents without persisting raw PII."""
         event = SecurityEvent(
             event_type=event_type,
             severity=severity,
-            ip_address=ip_address,
-            user_identifier=user_identifier,
-            details=details,
+            ip_address=hash_ip_for_privacy(ip_address),
+            user_identifier=hash_identifier_for_privacy(user_identifier),
+            details=scrub_pii(details),
         )
         db.add(event)

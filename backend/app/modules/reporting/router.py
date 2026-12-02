@@ -15,6 +15,8 @@ from backend.app.modules.auth.models import User
 from backend.app.modules.reporting.schemas import (
     ReportCreateRequest,
     ReportPublicOut,
+    PublicVerificationItem,
+    PublicStatusEvent,
     ReportDetailOut,
     ReportStatusUpdateRequest,
     ReportAssignRequest,
@@ -25,8 +27,48 @@ from backend.app.modules.reporting.service import ReportingService
 router = APIRouter(prefix="/reports", tags=["Citizen Reporting & Submissions"])
 
 
-def _to_public_out(report) -> ReportPublicOut:
-    """Helper to convert Report entity to ReportPublicOut."""
+def _to_public_out(report, db: Optional[Session] = None) -> ReportPublicOut:
+    """Convert a Report entity to a privacy-safe, honest public tracking view.
+
+    Only human-authored verification records are disclosed. AI suggestions,
+    confidence scores, narrative text and internal notes are never exposed.
+    """
+    decisions: List[PublicVerificationItem] = []
+    history: List[PublicStatusEvent] = []
+
+    if db is not None:
+        from backend.app.modules.verification.models import VerificationRecord
+
+        for claim in report.claims or []:
+            records = sorted(
+                (v for v in (claim.verifications or []) if isinstance(v, VerificationRecord)),
+                key=lambda v: v.created_at,
+                reverse=True,
+            )
+            if not records:
+                continue
+            latest = records[0]
+            doc = latest.official_document
+            decisions.append(
+                PublicVerificationItem(
+                    claim_id=claim.id,
+                    decision=latest.decision,
+                    public_clarification=latest.public_clarification,
+                    official_document_code=doc.document_code if doc else None,
+                    official_document_title=doc.title if doc else None,
+                    verified_at=latest.created_at,
+                )
+            )
+
+        history = [
+            PublicStatusEvent(
+                previous_status=h.previous_status,
+                new_status=h.new_status,
+                created_at=h.created_at,
+            )
+            for h in (report.status_history or [])
+        ]
+
     return ReportPublicOut(
         id=report.id,
         reference_number=report.reference_number,
@@ -40,6 +82,8 @@ def _to_public_out(report) -> ReportPublicOut:
         updated_at=report.updated_at,
         evidence_count=len(report.evidence_items) if report.evidence_items else 0,
         claims_count=len(report.claims) if report.claims else 0,
+        verification_decisions=decisions,
+        status_history=history,
     )
 
 
@@ -100,7 +144,7 @@ async def submit_report(
     )
 
     return APIResponse(
-        data=_to_public_out(report),
+        data=_to_public_out(report, db),
         message=f"Report successfully registered with reference code {report.reference_number}. Save this code to track progress.",
     )
 
@@ -120,7 +164,7 @@ def track_report(
         raise EntityNotFoundException("Report", reference_number)
 
     return APIResponse(
-        data=_to_public_out(report),
+        data=_to_public_out(report, db),
         message="Report status retrieved successfully.",
     )
 
@@ -137,7 +181,7 @@ def get_my_reports(
     """List authenticated user's submitted reports."""
     reports = ReportingService.list_user_reports(db=db, user_id=current_user.id)
     return APIResponse(
-        data=[_to_public_out(r) for r in reports],
+        data=[_to_public_out(r, db) for r in reports],
         message="User reports retrieved successfully.",
     )
 
@@ -290,7 +334,7 @@ def withdraw_report(
         reason=payload.reason,
     )
     return APIResponse(
-        data=_to_public_out(withdrawn),
+        data=_to_public_out(withdrawn, db),
         message="Report has been successfully withdrawn.",
     )
 

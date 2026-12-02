@@ -1,6 +1,7 @@
 """Cryptographic security utilities: Argon2id password hashing, JWT lifecycle, and integrity hashing."""
 
 import hashlib
+import json
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
@@ -82,6 +83,9 @@ def decode_token(token: str, expected_type: str = "access") -> Dict[str, Any]:
             settings.SECRET_KEY,
             algorithms=[settings.ALGORITHM],
             options={"require": ["exp", "sub", "iat"]},
+            # Tolerate small clock skew between issuer and verifier (e.g. WSL
+            # hosts with drifting clocks) without weakening signature checks.
+            leeway=5,
         )
         token_type = payload.get("type")
         if token_type != expected_type:
@@ -93,18 +97,76 @@ def decode_token(token: str, expected_type: str = "access") -> Dict[str, Any]:
         raise AuthenticationException(f"Invalid authentication token: {str(exc)}")
 
 
+def get_ip_hash_salt() -> str:
+    """Return the dedicated IP salt.
+
+    Deployments must set `IP_HASH_SALT` explicitly. The domain-separated
+    fallback preserves compatibility with existing installations until
+    production configuration validation is enabled (Phase 3).
+    """
+    if settings.IP_HASH_SALT:
+        return settings.IP_HASH_SALT
+    return f"civicshield-ip-salt-v1:{settings.SECRET_KEY}"
+
+
 def hash_ip_for_privacy(ip_address: Optional[str]) -> Optional[str]:
-    """Hash an IP address with a secret salt to prevent voter tracking while enabling anti-spam detection."""
+    """Hash an IP address with a dedicated server-side salt (never a JWT key)."""
     if not ip_address:
         return None
-    salted = f"{settings.SECRET_KEY}:{ip_address}"
+    salted = f"{get_ip_hash_salt()}:{ip_address}"
     return hashlib.sha256(salted.encode("utf-8")).hexdigest()
 
 
+def hash_identifier_for_privacy(value: Optional[str]) -> Optional[str]:
+    """Pseudonymise an email/user identifier before persisting it for incident response.
+
+    The result is a stable, non-reversible correlation key: enough to link repeat
+    offenders without exposing a citizen's email address in a security surface.
+    """
+    if not value:
+        return None
+    salted = f"{get_ip_hash_salt()}:identifier:{value.strip().lower()}"
+    return "ident-" + hashlib.sha256(salted.encode("utf-8")).hexdigest()[:32]
+
+
 def compute_audit_hash(previous_hash: str, action: str, entity_id: str, timestamp_str: str) -> str:
-    """Compute cryptographic hash chaining for tamper-evident audit ledger."""
+    """Legacy v1 ledger hash. Retained only to verify pre-v2 ledger entries."""
     entry_payload = f"{previous_hash}|{action}|{entity_id}|{timestamp_str}"
     return hashlib.sha256(entry_payload.encode("utf-8")).hexdigest()
+
+
+def compute_audit_hash_v2(
+    previous_hash: str,
+    *,
+    action: str,
+    entity_type: str,
+    entity_id: str,
+    user_id: Optional[str],
+    ip_address: Optional[str],
+    user_agent: Optional[str],
+    details: Optional[dict],
+    recorded_at: str,
+) -> str:
+    """Compute a v2 ledger hash covering the complete canonical entry payload.
+
+    v1 hashed only (previous_hash, action, entity_id, timestamp), which allowed
+    silent modification of `details`, actor identity and source metadata. v2
+    commits to every persisted field using a deterministic JSON encoding.
+    """
+    payload = {
+        "v": 2,
+        "previous_hash": previous_hash,
+        "action": action,
+        "entity_type": entity_type,
+        "entity_id": entity_id,
+        "user_id": user_id,
+        "ip_address": ip_address,
+        "user_agent": user_agent,
+        "details": details or {},
+        "recorded_at": recorded_at,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 _REVOKED_TOKENS_MEM_CACHE: set = set()

@@ -69,12 +69,11 @@ def list_audit_logs(
     include_in_schema=False,
 )
 def verify_audit_ledger(
-    limit: int = Query(10000, ge=10, le=50000),
     current_user: User = Depends(require_permission("audit:read")),
     db: Session = Depends(get_db),
 ) -> APIResponse[AuditLedgerVerificationResult]:
-    """Execute cryptographic proof validating that no audit record has been altered or deleted."""
-    result = SecurityAuditService.verify_ledger_integrity(db=db, limit=limit)
+    """Verify the entire ledger from genesis (no truncation, no client-controlled limit)."""
+    result = SecurityAuditService.verify_ledger_integrity(db=db)
     return APIResponse(
         data=result,
         message="Audit ledger cryptographic chain verification completed.",

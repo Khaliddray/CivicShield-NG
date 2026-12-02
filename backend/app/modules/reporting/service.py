@@ -3,6 +3,7 @@
 import os
 import secrets
 import hashlib
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -18,7 +19,7 @@ from backend.app.modules.reporting.models import Report, UploadedEvidence, Repor
 from backend.app.modules.reporting.schemas import ReportCreateRequest
 from backend.app.modules.verification.models import Claim
 from backend.app.modules.security_audit.models import AuditLog
-from backend.app.modules.security_audit.service import SecurityAuditService
+from backend.app.modules.security_audit.service import SecurityAuditService, serialized_ledger_write
 from backend.app.common.enums import ReportStatus, PriorityLevel, MediaType, VerificationDecision, ClaimCategory
 
 
@@ -37,9 +38,90 @@ class ReportingService:
                 return ref
         raise RuntimeError("Failed to generate unique reference number after 10 attempts.")
 
+    # Extensions are checked alongside magic bytes; a client-supplied filename
+    # or content_type is never trusted as proof of file type.
+    EXTENSIONS_BY_MIME = {
+        "image/jpeg": {".jpg", ".jpeg"},
+        "image/png": {".png"},
+        "image/webp": {".webp"},
+        "audio/mpeg": {".mp3"},
+        "audio/wav": {".wav"},
+        "audio/ogg": {".ogg", ".oga"},
+        "audio/mp4": {".m4a", ".mp4"},
+        "video/mp4": {".mp4", ".m4v"},
+        "video/webm": {".webm"},
+        "video/quicktime": {".mov"},
+        "application/pdf": {".pdf"},
+        "text/plain": {".txt"},
+    }
+    MAX_EVIDENCE_FILES = 10
+
+    @classmethod
+    def _sniff_media_type(cls, prefix: bytes, suffix: str) -> str:
+        """Determine the authoritative MIME type from bytes and extension.
+
+        Raises ValidationException for unknown, mismatched or executable content
+        before a single byte is written to the evidence vault.
+        """
+        allowed_extensions = set().union(*cls.EXTENSIONS_BY_MIME.values())
+        if suffix not in allowed_extensions:
+            raise ValidationException(
+                f"Unsupported evidence file extension '{suffix}'. "
+                "Allowed: images, audio, video, PDF and plain text."
+            )
+        if not prefix:
+            raise ValidationException("Evidence files must not be empty.")
+
+        detected: Optional[str] = None
+        if prefix.startswith(b"\xff\xd8\xff"):
+            detected = "image/jpeg"
+        elif prefix.startswith(b"\x89PNG\r\n\x1a\n"):
+            detected = "image/png"
+        elif prefix.startswith(b"RIFF") and prefix[8:12] == b"WEBP":
+            detected = "image/webp"
+        elif prefix.startswith(b"RIFF") and prefix[8:12] == b"WAVE":
+            detected = "audio/wav"
+        elif prefix.startswith(b"%PDF-"):
+            detected = "application/pdf"
+        elif prefix.startswith(b"OggS"):
+            detected = "audio/ogg"
+        elif prefix.startswith(b"ID3") or (len(prefix) > 1 and prefix[0] == 0xFF and prefix[1] & 0xE0 == 0xE0):
+            detected = "audio/mpeg"
+        elif prefix[4:8] == b"ftyp":
+            brand = prefix[8:12]
+            if brand.strip().startswith(b"M4A"):
+                detected = "audio/mp4"
+            elif brand.strip() == b"qt":
+                detected = "video/quicktime"
+            else:
+                detected = "video/mp4"
+        elif prefix.startswith(b"\x1aE\xdf\xa3"):
+            detected = "video/webm"
+        elif b"\x00" not in prefix:
+            try:
+                prefix.decode("utf-8")
+                detected = "text/plain"
+            except UnicodeDecodeError:
+                detected = None
+
+        if detected is None or suffix not in cls.EXTENSIONS_BY_MIME.get(detected, set()):
+            raise ValidationException(
+                f"Evidence file content does not match its declared type ({suffix}). "
+                "Executables, scripts and disguised files are rejected."
+            )
+        configured = (
+            settings.ALLOWED_IMAGE_TYPES
+            + settings.ALLOWED_AUDIO_TYPES
+            + settings.ALLOWED_VIDEO_TYPES
+            + settings.ALLOWED_DOCUMENT_TYPES
+        )
+        if detected not in configured:
+            raise ValidationException(f"Detected evidence type '{detected}' is not permitted.")
+        return detected
+
     @staticmethod
     def _detect_media_type(mime_type: str) -> str:
-        """Classify MIME type into domain MediaType."""
+        """Map a trusted (server-sniffed) MIME type into domain MediaType."""
         if mime_type in settings.ALLOWED_IMAGE_TYPES:
             return MediaType.IMAGE.value
         elif mime_type in settings.ALLOWED_AUDIO_TYPES:
@@ -54,6 +136,7 @@ class ReportingService:
             )
 
     @classmethod
+    @serialized_ledger_write
     def submit_report(
         cls,
         db: Session,
@@ -66,48 +149,36 @@ class ReportingService:
         reference_number = cls.generate_reference_number(db)
         ip_hash = hash_ip_for_privacy(client_ip)
 
-        report = Report(
-            reference_number=reference_number,
-            user_id=user_id,
-            title=report_data.title.strip(),
-            content_text=report_data.content_text.strip(),
-            encounter_location=report_data.encounter_location.strip() if report_data.encounter_location else None,
-            nigerian_state=report_data.nigerian_state,
-            incident_date=report_data.incident_date or datetime.now(timezone.utc),
-            status=ReportStatus.SUBMITTED.value,
-            priority=PriorityLevel.MEDIUM.value,
-            submitter_ip_hash=ip_hash,
-        )
-        db.add(report)
-        db.flush()
+        # Stage and validate ALL evidence before writing a report row or a final
+        # file. Nothing untrusted is ever persisted or served from the vault.
+        staged: List[dict] = []
+        staged_paths: List[Path] = []
+        try:
+            if files:
+                if len(files) > cls.MAX_EVIDENCE_FILES:
+                    raise ValidationException(
+                        f"At most {cls.MAX_EVIDENCE_FILES} evidence files may be attached to one report."
+                    )
+                settings.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+                CHUNK_SIZE = 64 * 1024
+                for upload in files:
+                    if not upload.filename:
+                        continue
 
-        # Record initial status transition
-        history = ReportStatusHistory(
-            report_id=report.id,
-            previous_status="NONE",
-            new_status=ReportStatus.SUBMITTED.value,
-            notes="Report initially submitted by citizen.",
-            changed_by_user_id=user_id,
-        )
-        db.add(history)
+                    extension = Path(upload.filename).suffix.lower() or ".bin"
+                    prefix = upload.file.read(4096)
+                    upload.file.seek(0)
+                    mime_type = cls._sniff_media_type(prefix, extension)
+                    media_type = cls._detect_media_type(mime_type)
 
-        # Process attached evidence files with chunked streaming (64KB buffer)
-        if files:
-            settings.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-            CHUNK_SIZE = 64 * 1024
-            for upload in files:
-                if not upload.filename:
-                    continue
+                    fd, temp_name = tempfile.mkstemp(prefix="stage-", suffix=".part", dir=settings.UPLOAD_DIR)
+                    os.close(fd)
+                    temp_path = Path(temp_name)
+                    staged_paths.append(temp_path)
 
-                extension = Path(upload.filename).suffix.lower() or ".bin"
-                safe_filename = f"{secrets.token_hex(16)}{extension}"
-                target_path = settings.UPLOAD_DIR / safe_filename
-
-                hasher = hashlib.sha256()
-                file_size = 0
-
-                try:
-                    with open(target_path, "wb") as f:
+                    hasher = hashlib.sha256()
+                    file_size = 0
+                    with open(temp_path, "wb") as f:
                         while True:
                             chunk = upload.file.read(CHUNK_SIZE)
                             if not chunk:
@@ -115,63 +186,99 @@ class ReportingService:
                             file_size += len(chunk)
                             if file_size > settings.MAX_UPLOAD_SIZE_BYTES:
                                 raise ValidationException(
-                                    f"File '{upload.filename}' ({file_size / (1024*1024):.2f}MB) exceeds maximum allowed limit of {settings.MAX_UPLOAD_SIZE_BYTES / (1024*1024):.0f}MB."
+                                    f"File '{upload.filename}' exceeds the {settings.MAX_UPLOAD_SIZE_BYTES / (1024*1024):.0f}MB limit."
                                 )
                             hasher.update(chunk)
                             f.write(chunk)
-                except Exception:
-                    if target_path.exists():
-                        target_path.unlink()
-                    raise
 
-                mime_type = upload.content_type or "application/octet-stream"
-                media_type = cls._detect_media_type(mime_type)
-                sha256_hash = hasher.hexdigest()
+                    safe_filename = f"{secrets.token_hex(16)}{extension}"
+                    staged.append(
+                        {
+                            "original_file_name": upload.filename[:255],
+                            "file_name": safe_filename,
+                            "file_type": media_type,
+                            # Authoritative MIME from magic bytes, never client input.
+                            "mime_type": mime_type,
+                            "file_size_bytes": file_size,
+                            "storage_path": str(settings.UPLOAD_DIR / safe_filename),
+                            "sha256_hash": hasher.hexdigest(),
+                            "temp_path": temp_path,
+                        }
+                    )
 
-                evidence = UploadedEvidence(
+            report = Report(
+                reference_number=reference_number,
+                user_id=user_id,
+                title=report_data.title.strip(),
+                content_text=report_data.content_text.strip(),
+                encounter_location=report_data.encounter_location.strip() if report_data.encounter_location else None,
+                nigerian_state=report_data.nigerian_state,
+                incident_date=report_data.incident_date or datetime.now(timezone.utc),
+                status=ReportStatus.SUBMITTED.value,
+                priority=PriorityLevel.MEDIUM.value,
+                submitter_ip_hash=ip_hash,
+            )
+            db.add(report)
+            db.flush()
+
+            db.add(
+                ReportStatusHistory(
                     report_id=report.id,
-                    file_name=safe_filename,
-                    original_file_name=upload.filename[:255],
-                    file_type=media_type,
-                    mime_type=mime_type,
-                    file_size_bytes=file_size,
-                    storage_path=str(target_path),
-                    sha256_hash=sha256_hash,
+                    previous_status="NONE",
+                    new_status=ReportStatus.SUBMITTED.value,
+                    notes="Report initially submitted by citizen.",
+                    changed_by_user_id=user_id,
                 )
-                db.add(evidence)
+            )
 
-        # Initialize primary unverified claim from the report content
-        claim = Claim(
-            report_id=report.id,
-            claim_text=report.title,
-            category=ClaimCategory.GENERAL_ELECTORAL.value,
-            ai_confidence_score=0.5,
-            ai_analysis_summary="Preliminary submission received. Pending automated claim extraction and registry matching.",
-            ai_suggested_status=VerificationDecision.UNVERIFIED.value,
-            requires_human_review=True,
-        )
-        db.add(claim)
+            for item in staged:
+                db.add(UploadedEvidence(report_id=report.id, **{k: v for k, v in item.items() if k != "temp_path"}))
 
-        # Audit log
-        SecurityAuditService.record_audit(
-            db=db,
-            action="REPORT_SUBMITTED",
-            entity_type="REPORT",
-            entity_id=report.id,
-            user_id=user_id,
-            ip_address=client_ip,
-            details={
-                "reference_number": reference_number,
-                "state": report.nigerian_state,
-                "files_count": len(files) if files else 0,
-            },
-            commit=False,
-        )
+            db.add(
+                Claim(
+                    report_id=report.id,
+                    claim_text=report.title,
+                    category=ClaimCategory.GENERAL_ELECTORAL.value,
+                    ai_confidence_score=0.5,
+                    ai_analysis_summary="Preliminary submission received. Pending automated claim extraction and registry matching.",
+                    ai_suggested_status=VerificationDecision.UNVERIFIED.value,
+                    requires_human_review=True,
+                )
+            )
 
-        db.commit()
-        db.refresh(report)
-        logger.info(f"New report ingested: {reference_number} (State: {report.nigerian_state})")
-        return report
+            SecurityAuditService.record_audit(
+                db=db,
+                action="REPORT_SUBMITTED",
+                entity_type="REPORT",
+                entity_id=report.id,
+                user_id=user_id,
+                ip_address=client_ip,
+                details={
+                    "reference_number": reference_number,
+                    "state": report.nigerian_state,
+                    "files_count": len(staged),
+                },
+                commit=False,
+            )
+
+            # Promote staged files only once all validation and DB writes succeed.
+            for item in staged:
+                os.replace(item["temp_path"], item["storage_path"])
+            db.commit()
+            db.refresh(report)
+            logger.info(f"New report ingested: {reference_number} (State: {report.nigerian_state})")
+            return report
+        except Exception:
+            db.rollback()
+            for path in staged_paths:
+                if path.exists():
+                    path.unlink()
+            # Remove any promoted files if a failure occurred after promotion.
+            for item in staged:
+                final = Path(item["storage_path"])
+                if final.exists() and final not in staged_paths:
+                    final.unlink()
+            raise
 
     @staticmethod
     def get_by_reference(db: Session, reference_number: str) -> Optional[Report]:
@@ -229,8 +336,54 @@ class ReportingService:
         )
         return items, total_count
 
-    @staticmethod
+    # Authoritative lifecycle. Statuses are an enum, not free text, and only
+    # forward transitions are permitted so a client cannot fabricate a result.
+    ALLOWED_STATUS_TRANSITIONS = {
+        ReportStatus.SUBMITTED.value: {
+            ReportStatus.ANALYZING.value,
+            ReportStatus.UNDER_REVIEW.value,
+            ReportStatus.DISMISSED.value,
+            ReportStatus.WITHDRAWN.value,
+        },
+        ReportStatus.ANALYZING.value: {
+            ReportStatus.UNDER_REVIEW.value,
+            ReportStatus.DISMISSED.value,
+            ReportStatus.WITHDRAWN.value,
+        },
+        ReportStatus.UNDER_REVIEW.value: {
+            ReportStatus.VERIFIED.value,
+            ReportStatus.RESOLVED.value,
+            ReportStatus.DISMISSED.value,
+            ReportStatus.WITHDRAWN.value,
+        },
+        ReportStatus.VERIFIED.value: {
+            ReportStatus.RESOLVED.value,
+            ReportStatus.UNDER_REVIEW.value,
+            ReportStatus.WITHDRAWN.value,
+        },
+        ReportStatus.RESOLVED.value: {ReportStatus.WITHDRAWN.value},
+        ReportStatus.DISMISSED.value: {ReportStatus.WITHDRAWN.value},
+        ReportStatus.WITHDRAWN.value: set(),
+    }
+
+    @classmethod
+    def _validate_status_transition(cls, old_status: str, new_status: str) -> None:
+        valid = {status.value for status in ReportStatus}
+        if new_status not in valid:
+            raise ValidationException(
+                f"Unknown report status '{new_status}'. Valid statuses: {sorted(valid)}."
+            )
+        allowed = cls.ALLOWED_STATUS_TRANSITIONS.get(old_status, set())
+        if new_status != old_status and new_status not in allowed:
+            raise ValidationException(
+                f"Invalid report status transition {old_status} -> {new_status}. "
+                f"Allowed from {old_status}: {sorted(allowed) or ['none (terminal state)']}."
+            )
+
+    @classmethod
+    @serialized_ledger_write
     def update_status(
+        cls,
         db: Session,
         report_id: str,
         new_status: str,
@@ -243,6 +396,7 @@ class ReportingService:
             raise EntityNotFoundException("Report", report_id)
 
         old_status = report.status
+        cls._validate_status_transition(old_status, new_status)
         report.status = new_status
         report.updated_at = datetime.now(timezone.utc)
 
@@ -349,7 +503,7 @@ class ReportingService:
             raise EntityNotFoundException("Report", report_id)
 
         old_status = report.status
-        report.status = "WITHDRAWN"
+        report.status = ReportStatus.WITHDRAWN.value
         report.updated_at = datetime.now(timezone.utc)
 
         history = ReportStatusHistory(

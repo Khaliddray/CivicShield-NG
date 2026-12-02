@@ -12,7 +12,12 @@ from datetime import datetime, timezone
 from backend.app.core.config import settings
 from backend.app.core.logging import logger
 from backend.app.core.database import get_db
-from backend.app.core.rate_limit import rate_limiter, RATE_LIMIT_POLICIES
+from backend.app.core.init_db import init_database
+from backend.app.core.rate_limit import (
+    rate_limiter,
+    RATE_LIMIT_POLICIES,
+    resolve_client_ip,
+)
 from backend.app.core.exceptions import (
     CivicShieldException,
     civicshield_exception_handler,
@@ -38,6 +43,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Ensure upload directory exists securely
     settings.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     logger.info(f"Media upload directory verified at: {settings.UPLOAD_DIR.resolve()}")
+
+    # Idempotent fresh-database bootstrap: creates any missing table and seeds
+    # the authoritative RBAC catalogue. Existing data is never modified.
+    init_database()
 
     yield
 
@@ -68,9 +77,14 @@ app.add_middleware(
 async def security_and_rate_limit_middleware(request: Request, call_next):
     """Enforce defense-in-depth rate limits and inject hardened HTTP security headers."""
     # 1. Rate Limiting Check on Sensitive Endpoints
-    client_ip = request.client.host if request.client else "127.0.0.1"
-    path = request.url.path
-    if path in RATE_LIMIT_POLICIES and request.method == "POST":
+    client_ip = resolve_client_ip(request)
+    # Normalise trailing slashes so `/reports/` cannot bypass the `/reports` policy.
+    path = request.url.path.rstrip("/") or "/"
+    if (
+        settings.RATE_LIMIT_ENABLED
+        and request.method.upper() == "POST"
+        and path in RATE_LIMIT_POLICIES
+    ):
         limit, window = RATE_LIMIT_POLICIES[path]
         allowed, retry_after = rate_limiter.is_allowed(client_ip, limit=limit, window_seconds=window)
         if not allowed:
@@ -89,7 +103,13 @@ async def security_and_rate_limit_middleware(request: Request, call_next):
 
     response = await call_next(request)
 
-    # 2. Hardened Security Headers
+    # 2. Never allow browsers or intermediaries to replay "official" API data
+    #    from cache. Offline mode shows an explicit disclaimer instead.
+    if path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
+
+    # 3. Hardened Security Headers
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-XSS-Protection"] = "1; mode=block"
@@ -147,6 +167,18 @@ def health_check(db: Session = Depends(get_db)) -> APIResponse[dict]:
         "version": settings.PROJECT_VERSION,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
+
+    # A degraded database must fail orchestration health checks, otherwise
+    # traffic is routed to an instance that cannot serve any request.
+    if db_status != "healthy":
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content=APIResponse(
+                data=health_data,
+                message="System health check failed: database unavailable.",
+                success=False,
+            ).model_dump(mode="json"),
+        )
 
     return APIResponse(
         data=health_data,

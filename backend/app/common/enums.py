@@ -22,6 +22,7 @@ class ReportStatus(str, Enum):
     VERIFIED = "VERIFIED"
     RESOLVED = "RESOLVED"
     DISMISSED = "DISMISSED"
+    WITHDRAWN = "WITHDRAWN"
 
 
 class PriorityLevel(str, Enum):
@@ -79,10 +80,12 @@ class AlertStatus(str, Enum):
 
     DRAFT = "DRAFT"
     PENDING_APPROVAL = "PENDING_APPROVAL"
+    APPROVED = "APPROVED"
     ACTIVE = "ACTIVE"
     UPDATED = "UPDATED"
     WITHDRAWN = "WITHDRAWN"
     EXPIRED = "EXPIRED"
+    REJECTED = "REJECTED"
 
 
 class AlertScope(str, Enum):

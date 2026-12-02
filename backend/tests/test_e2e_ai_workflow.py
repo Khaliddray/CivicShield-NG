@@ -147,6 +147,7 @@ class TestE2EAIFunctionality(unittest.TestCase):
         # Step 7: Detect similar submitted reports
         sim_res = self.client.post(
             "/api/v1/ai/similar-reports",
+            headers={"Authorization": f"Bearer {self.analyst_token}"},
             json={"target_text": submitted_content, "report_id": report_id},
         )
         self.assertEqual(sim_res.status_code, 200)

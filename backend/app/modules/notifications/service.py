@@ -17,15 +17,16 @@ from backend.app.modules.notifications.schemas import (
 )
 from backend.app.modules.notifications.channels.in_app import InAppNotificationChannel
 from backend.app.modules.verification.models import VerificationRecord
-from backend.app.modules.auth.models import User
+from backend.app.modules.auth.models import User, Role
 from backend.app.modules.security_audit.models import AuditLog
-from backend.app.modules.security_audit.service import SecurityAuditService
+from backend.app.modules.security_audit.service import SecurityAuditService, serialized_ledger_write
 from backend.app.common.enums import (
     AlertStatus,
     AlertSeverity,
     AlertCategory,
     AlertScope,
     VerificationDecision,
+    UserRoleType,
 )
 
 
@@ -33,6 +34,33 @@ class NotificationService:
     """Manages early warning alert lifecycle, dual-key approval gates, and multi-channel distribution."""
 
     _in_app_channel = InAppNotificationChannel()
+
+    # Only these roles may supply the second key. Permission alone is not
+    # sufficient: `alerts:approve` is deliberately not granted to ANALYST.
+    APPROVER_ROLES = frozenset(
+        {UserRoleType.VERIFICATION_OFFICER.value, UserRoleType.ADMINISTRATOR.value}
+    )
+
+    @classmethod
+    def _assert_independent_approver(cls, db: Session, alert: Alert, approver_id: str) -> None:
+        """Enforce dual-key separation between alert author and authorising officer."""
+        if alert.created_by_user_id and alert.created_by_user_id == approver_id:
+            raise ValidationException(
+                "Dual-key violation: the officer who drafted an alert cannot approve that same alert."
+            )
+
+        approver = db.execute(select(User).where(User.id == approver_id)).scalar_one_or_none()
+        if not approver:
+            raise EntityNotFoundException("User", approver_id)
+
+        role_names = {
+            role.name if isinstance(role, Role) else str(getattr(role, "name", role))
+            for role in approver.roles
+        }
+        if not role_names.intersection(cls.APPROVER_ROLES):
+            raise ValidationException(
+                "Dual-key violation: only a Verification Officer or Administrator may authorise broadcast."
+            )
 
     @staticmethod
     def generate_alert_reference(db: Session) -> str:
@@ -47,6 +75,7 @@ class NotificationService:
         raise RuntimeError("Failed to generate unique alert reference after 10 attempts.")
 
     @classmethod
+    @serialized_ledger_write
     def create_alert_draft(
         cls,
         db: Session,
@@ -118,6 +147,7 @@ class NotificationService:
         return alert
 
     @classmethod
+    @serialized_ledger_write
     def approve_and_broadcast(
         cls,
         db: Session,
@@ -128,6 +158,12 @@ class NotificationService:
         alert = db.execute(select(Alert).where(Alert.id == alert_id)).scalar_one_or_none()
         if not alert:
             raise EntityNotFoundException("Alert", alert_id)
+
+        if alert.status != AlertStatus.PENDING_APPROVAL.value:
+            raise ValidationException(
+                f"Only alerts in PENDING_APPROVAL can be broadcast (current status: {alert.status})."
+            )
+        cls._assert_independent_approver(db, alert, approver_id)
 
         now = datetime.now(timezone.utc)
         suppression_cutoff = now - timedelta(hours=settings.ALERT_DUPLICATION_WINDOW_HOURS)
@@ -193,6 +229,7 @@ class NotificationService:
         return alert
 
     @staticmethod
+    @serialized_ledger_write
     def withdraw_alert(
         db: Session,
         alert_id: str,
@@ -203,6 +240,15 @@ class NotificationService:
         alert = db.execute(select(Alert).where(Alert.id == alert_id)).scalar_one_or_none()
         if not alert:
             raise EntityNotFoundException("Alert", alert_id)
+
+        if alert.status not in {
+            AlertStatus.ACTIVE.value,
+            AlertStatus.UPDATED.value,
+            AlertStatus.PENDING_APPROVAL.value,
+        }:
+            raise ValidationException(
+                f"Only active or pending alerts can be withdrawn (current status: {alert.status})."
+            )
 
         alert.status = AlertStatus.WITHDRAWN.value
         alert.full_clarification += f"\n\n[OFFICIAL WITHDRAWAL ADVISORY - {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}]: {reason.strip()}"
@@ -232,8 +278,10 @@ class NotificationService:
         logger.info(f"Alert {alert.alert_reference} withdrawn by officer {officer_id}")
         return alert
 
-    @staticmethod
+    @classmethod
+    @serialized_ledger_write
     def reject_alert(
+        cls,
         db: Session,
         alert_id: str,
         reason: str,
@@ -243,6 +291,15 @@ class NotificationService:
         alert = db.execute(select(Alert).where(Alert.id == alert_id)).scalar_one_or_none()
         if not alert:
             raise EntityNotFoundException("Alert", alert_id)
+
+        if alert.status not in {
+            AlertStatus.DRAFT.value,
+            AlertStatus.PENDING_APPROVAL.value,
+        }:
+            raise ValidationException(
+                f"Only draft or pending alerts can be rejected (current status: {alert.status})."
+            )
+        cls._assert_independent_approver(db, alert, officer_id)
 
         alert.status = "REJECTED"
         alert.updated_at = datetime.now(timezone.utc)
@@ -278,6 +335,11 @@ class NotificationService:
         alert = db.execute(select(Alert).where(Alert.id == alert_id)).scalar_one_or_none()
         if not alert:
             raise EntityNotFoundException("Alert", alert_id)
+
+        if alert.status not in {AlertStatus.DRAFT.value, AlertStatus.PENDING_APPROVAL.value}:
+            raise ValidationException(
+                f"Only draft alerts can be submitted for approval (current status: {alert.status})."
+            )
 
         alert.status = AlertStatus.PENDING_APPROVAL.value
         alert.updated_at = datetime.now(timezone.utc)
@@ -375,6 +437,24 @@ class NotificationService:
             )
         ).scalar_one()
         return count
+
+    @staticmethod
+    def list_alerts_for_review(
+        db: Session,
+        limit: int = 100,
+        alert_status: Optional[str] = None,
+    ) -> List[Alert]:
+        """Institutional queue of all alert lifecycle states (drafts included).
+
+        The public `/alerts/active` feed deliberately exposes only approved alerts;
+        the Command Centre needs drafts and pending approvals to operate the
+        dual-key protocol, so it uses this permission-gated listing instead.
+        """
+        query = select(Alert)
+        if alert_status:
+            query = query.where(Alert.status == alert_status)
+        query = query.order_by(desc(Alert.created_at)).limit(max(1, min(limit, 100)))
+        return list(db.execute(query).scalars().all())
 
     @staticmethod
     def get_active_alerts(
